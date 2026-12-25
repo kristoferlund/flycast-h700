@@ -184,6 +184,24 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 	verify(rbi->code != nullptr);
 
 	bm_AddBlock(rbi);
+#ifdef JIT_DUMP
+	{
+		// Development only: log each compiled block for tools/h700/jithot.py
+		static FILE *f = getenv("JIT_DUMP") ? fopen(getenv("JIT_DUMP"), "w") : nullptr;
+		if (f != nullptr)
+		{
+			fprintf(f, "BLOCK %x %x %08x cyc %d ops %d type %d chk %d\n", (u32)((u8 *)rbi->code - CodeCache), rbi->host_code_size,
+					rbi->vaddr, rbi->guest_cycles, rbi->guest_opcodes, rbi->BlockType, block_check);
+			for (const auto& op : rbi->oplist)
+				fprintf(f, "  %02x %s\n", op.guest_offs, op.dissasm().c_str());
+			fprintf(f, "CODE");
+			for (u32 i = 0; i < rbi->host_code_size; i += 4)
+				fprintf(f, " %08x", *(u32 *)((u8 *)rbi->code + i));
+			fprintf(f, "\n");
+			fflush(f);
+		}
+	}
+#endif
 
 	codeBuffer.useTempBuffer(false);
 
