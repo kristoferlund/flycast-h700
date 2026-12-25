@@ -59,7 +59,8 @@ static void readContext(const EXCEPTION_POINTERS *ep, host_context_t &context)
 	context.reg[14] = ep->ContextRecord->Lr;
 #elif defined(_M_ARM64)
 	context.pc = ep->ContextRecord->Pc;
-	context.x0 = ep->ContextRecord->X0;
+	for (int i = 0; i < 29; i++)
+		context.x[i] = ep->ContextRecord->X[i];
 #elif defined(_M_IX86)
 	context.pc = ep->ContextRecord->Eip;
 	context.esp = ep->ContextRecord->Esp;
@@ -94,7 +95,8 @@ static void writeContext(EXCEPTION_POINTERS *ep, const host_context_t &context)
 	ep->ContextRecord->Lr = context.reg[14];
 #elif defined(_M_ARM64)
 	ep->ContextRecord->Pc = context.pc;
-	ep->ContextRecord->X0 = context.x0;
+	for (int i = 0; i < 29; i++)
+		ep->ContextRecord->X[i] = context.x[i];
 #elif defined(_M_IX86)
 	ep->ContextRecord->Eip = context.pc;
 	ep->ContextRecord->Esp = context.esp;

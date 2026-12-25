@@ -51,6 +51,9 @@ struct DynaRBI : RuntimeBlockInfo
 	: sh4ctx(sh4ctx), codeBuffer(codeBuffer) {}
 	u32 Relink() override;
 
+	// Host register holding the branch condition (0 or 1) at the end of the block, or -1
+	int condReg = -1;
+
 private:
 	Sh4Context& sh4ctx;
 	Sh4CodeBuffer& codeBuffer;
@@ -74,6 +77,27 @@ static DynaCode *linkBlockBranchStub;
 static DynaCode *linkBlockNextStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
+
+// Out-of-line handlers for the memory accesses that can't use the fast path.
+// They take the address in w0 and move the value from/to the allocated registers.
+static constexpr int STUB_GREGS = 8;	// w19-w26
+static constexpr int STUB_FREGS = 8;	// s8-s15
+static constexpr int FIRST_GREG = 19;
+static constexpr int FIRST_FREG = 8;
+static DynaCode *readStub[3][STUB_GREGS];		// size 1, 2, 4
+static DynaCode *readStubF[STUB_FREGS];
+static DynaCode *readStub64[STUB_FREGS][STUB_FREGS];
+static DynaCode *writeStub[3][STUB_GREGS];
+static DynaCode *writeStubF[STUB_FREGS];
+static DynaCode *writeStub64[STUB_FREGS][STUB_FREGS];
+static DynaCode *sqStub[STUB_GREGS];
+static DynaCode *sqStubF[STUB_FREGS];
+static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
+
+// Additional stack slots after the saved registers
+static constexpr int FRAME_SIZE = 176;
+static constexpr int FRAME_LR = 160;
+static constexpr int FRAME_FPCB = 168;
 
 static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
 {
@@ -121,6 +145,7 @@ static void do_sqw_mmu_no_ex(u32 addr, Sh4Context *ctx, u32 pc)
 
 class Arm64Assembler : public MacroAssembler
 {
+	friend class Arm64Dynarec;
 	typedef void (MacroAssembler::*Arm64Op_RRO)(const Register&, const Register&, const Operand&);
 	typedef void (MacroAssembler::*Arm64Op_RROF)(const Register&, const Register&, const Operand&, enum FlagsUpdate);
 	typedef void (MacroAssembler::*Arm64Fop_RRR)(const VRegister&, const VRegister&, const VRegister&);
@@ -265,13 +290,11 @@ public:
 		regalloc.DoAlloc(block);
 
 		// scheduler
-		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Cmp(w1, 0);
+		// The call is out of line so that the common case doesn't take a branch
+		Label sched_call;
 		Label cycles_remaining;
-		B(&cycles_remaining, pl);
-		Mov(w0, block->vaddr);
-		GenCall(arm64_intc_sched);
-		Mov(w1, w0);
+		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Tbnz(w1, 31, &sched_call);
 		Bind(&cycles_remaining);
 
 		Sub(w1, w1, block->guest_cycles);
@@ -600,37 +623,23 @@ public:
 					{
 						reg1 = regalloc.MapRegister(op.rs1);
 					}
-					Label positive_shift, negative_shift, end;
+					// rs2 >= 0: rd = rs1 << (rs2 & 31)
+					// rs2 < 0:  rd = rs1 >> (32 - (rs2 & 31)) == (rs1 >> 1) >> (~rs2 & 31)
 					const Register rs2 = regalloc.MapRegister(op.rs2);
-					Tbz(rs2, 31, &positive_shift);
-					Cmn(rs2, 32);
-					B(&negative_shift, ne);
-					const Register rd = regalloc.MapRegister(op.rd);
-					// rs2 == -32 => rd = 0 (logical) or 0/-1 (arith)
+					Mvn(w1, rs2);
 					if (op.op == shop_shld)
-						// Logical shift
-						//Lsr(rd, reg1, 31);
-						Mov(rd, wzr);
+					{
+						Lsr(w2, reg1, 1);
+						Lsr(w1, w2, w1);
+					}
 					else
-						// Arithmetic shift
-						Asr(rd, reg1, 31);
-					B(&end);
-
-					Bind(&positive_shift);
-					// rs2 >= 0 => left shift
-					Lsl(rd, reg1, rs2);
-					B(&end);
-
-					Bind(&negative_shift);
-					// rs2 < 0 => right shift
-					Neg(w1, rs2);
-					if (op.op == shop_shld)
-						// Logical shift
-						Lsr(rd, reg1, w1);
-					else
-						// Arithmetic shift
-						Asr(rd, reg1, w1);
-					Bind(&end);
+					{
+						Asr(w2, reg1, 1);
+						Asr(w1, w2, w1);
+					}
+					Lsl(w2, reg1, rs2);
+					Cmp(rs2, 0);
+					Csel(regalloc.MapRegister(op.rd), w2, w1, ge);
 				}
 				break;
 
@@ -685,17 +694,12 @@ public:
 						reg2 = regalloc.MapRegister(op.rs2);
 					}
 					Eor(w1, reg1, reg2);
-					const Register rd = regalloc.MapRegister(op.rd);
-					Mov(rd, wzr);
-					Mov(w2, wzr);	// wzr not supported by csinc (?!)
-					Tst(w1, 0xFF000000);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x00FF0000);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x0000FF00);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x000000FF);
-					Csinc(rd, rd, w2, ne);
+					// Look for a zero byte: (v - 0x01010101) & ~v & 0x80808080
+					Mov(w2, 0x01010101);
+					Sub(w2, w1, w2);
+					Bic(w2, w2, w1);
+					Tst(w2, 0x80808080);
+					Cset(regalloc.MapRegister(op.rd), ne);
 				}
 				break;
 
@@ -909,38 +913,60 @@ public:
 				}
 				break;
 
-			/* fall back to the canonical implementations for better precision
+			// Products of single precision values are exact in double precision, so these give the same
+			// results as the canonical implementations.
 			case shop_fipr:
-				Add(x9, x28, op.rs1.reg_offset());
-				Ld1(v0.V4S(), MemOperand(x9));
-				if (op.rs1._reg != op.rs2._reg)
+				Ldr(q0, sh4_context_vec_operand(op.rs1));
+				Fcvtl(v2.V2D(), v0.V2S());
+				Fcvtl2(v3.V2D(), v0.V4S());
+				if (op.rs1._reg == op.rs2._reg)
 				{
-					Add(x9, x28, op.rs2.reg_offset());
-					Ld1(v1.V4S(), MemOperand(x9));
-					Fmul(v0.V4S(), v0.V4S(), v1.V4S());
+					Fmul(v0.V2D(), v2.V2D(), v2.V2D());
+					Fmul(v1.V2D(), v3.V2D(), v3.V2D());
 				}
 				else
-					Fmul(v0.V4S(), v0.V4S(), v0.V4S());
-				Faddp(v1.V4S(), v0.V4S(), v0.V4S());
-				Faddp(regalloc.MapVRegister(op.rd), v1.V2S());
+				{
+					Ldr(q1, sh4_context_vec_operand(op.rs2));
+					Fcvtl(v4.V2D(), v1.V2S());
+					Fcvtl2(v5.V2D(), v1.V4S());
+					Fmul(v0.V2D(), v2.V2D(), v4.V2D());
+					Fmul(v1.V2D(), v3.V2D(), v5.V2D());
+				}
+				// Add in order: ((0 + 1) + 2) + 3
+				Faddp(d2, v0.V2D());
+				Fadd(d2, d2, d1);
+				Mov(d3, v1.V2D(), 1);
+				Fadd(d2, d2, d3);
+				Fcvt(regalloc.MapVRegister(op.rd), d2);
 				break;
 
 			case shop_ftrv:
-				Add(x9, x28, op.rs1.reg_offset());
-				Ld1(v0.V4S(), MemOperand(x9));
-				Add(x9, x28, op.rs2.reg_offset());
-				Ld1(v1.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v2.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v3.V4S(), MemOperand(x9, 16, PostIndex));
-				Ld1(v4.V4S(), MemOperand(x9, 16, PostIndex));
-				Fmul(v5.V4S(), v1.V4S(), s0, 0);
-				Fmla(v5.V4S(), v2.V4S(), s0, 1);
-				Fmla(v5.V4S(), v3.V4S(), s0, 2);
-				Fmla(v5.V4S(), v4.V4S(), s0, 3);
-				Add(x9, x28, op.rd.reg_offset());
-				St1(v5.V4S(), MemOperand(x9));
+				Ldr(q0, sh4_context_vec_operand(op.rs1));
+				Add(x9, x28, getRegOffset(op.rs2._reg));
+				Ldp(q1, q2, MemOperand(x9));
+				Ldp(q3, q4, MemOperand(x9, 32));
+				Fcvtl(v5.V2D(), v0.V2S());			// v5: fn[0], fn[1]
+				Fcvtl2(v0.V2D(), v0.V4S());			// v0: fn[2], fn[3]
+				Fcvtl(v16.V2D(), v1.V2S());
+				Fcvtl2(v17.V2D(), v1.V4S());
+				Fcvtl(v18.V2D(), v2.V2S());
+				Fcvtl2(v19.V2D(), v2.V4S());
+				Fcvtl(v20.V2D(), v3.V2S());
+				Fcvtl2(v21.V2D(), v3.V4S());
+				Fcvtl(v22.V2D(), v4.V2S());
+				Fcvtl2(v23.V2D(), v4.V4S());
+				Fmul(v6.V2D(), v16.V2D(), v5.D(), 0);
+				Fmul(v7.V2D(), v17.V2D(), v5.D(), 0);
+				Fmla(v6.V2D(), v18.V2D(), v5.D(), 1);
+				Fmla(v7.V2D(), v19.V2D(), v5.D(), 1);
+				Fmla(v6.V2D(), v20.V2D(), v0.D(), 0);
+				Fmla(v7.V2D(), v21.V2D(), v0.D(), 0);
+				Fmla(v6.V2D(), v22.V2D(), v0.D(), 1);
+				Fmla(v7.V2D(), v23.V2D(), v0.D(), 1);
+				Fcvtn(v0.V2S(), v6.V2D());
+				Fcvtn2(v0.V4S(), v7.V2D());
+				Str(q0, sh4_context_vec_operand(op.rd));
 				break;
-			*/
 
 			case shop_frswap:
 				Add(x9, x28, op.rs1.reg_offset());
@@ -977,12 +1003,32 @@ public:
 			}
 			regalloc.OpEnd(&op);
 		}
+		DynaRBI *rbi = static_cast<DynaRBI *>(block);
+		rbi->condReg = -1;
+		if (block->BlockType == BET_Cond_0 || block->BlockType == BET_Cond_1)
+		{
+			// Use the value in the host register instead of loading back what was just stored
+			if (block->has_jcond)
+				rbi->condReg = 29;
+			else
+			{
+				shil_param srT(reg_sr_T);
+				if (regalloc.IsAllocg(srT))
+					rbi->condReg = regalloc.MapRegister(srT).GetCode();
+			}
+		}
 		regalloc.Cleanup();
 
 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
 		block->relink_data = 0;
 
 		RelinkBlock(block);
+
+		Bind(&sched_call);
+		Mov(w0, block->vaddr);
+		GenCall(arm64_intc_sched);
+		Mov(w1, w0);
+		B(&cycles_remaining);
 
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
@@ -1093,6 +1139,12 @@ public:
 		u32 offset = getRegOffset(reg);
 		verify((offset & 3) == 0 && offset <= 16380);	// FIXME 64-bit regs need multiple of 8 up to 32760
 		return MemOperand(x28, offset);
+	}
+
+	MemOperand sh4_context_vec_operand(const shil_param& param)
+	{
+		// Might not be 16-byte aligned in which case the assembler uses another form
+		return MemOperand(x28, getRegOffset(param._reg));
 	}
 
 	void GenReadMemorySlow(u32 size)
@@ -1209,16 +1261,21 @@ public:
 				// if (*jdyn == 0)
 				//   next_pc = branch_pc_value;
 
-				if (block->has_jcond)
+				const int condReg = static_cast<DynaRBI *>(block)->condReg;
+				Register cond = w11;
+				if (condReg != -1)
+					cond = Register(condReg, 32);
+				else if (block->has_jcond)
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
 				else
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
 
-				Cmp(w11, block->BlockType & 1);
-
 				Label branch_not_taken;
 
-				B(ne, &branch_not_taken);
+				if (block->BlockType & 1)
+					Cbz(cond, &branch_not_taken);
+				else
+					Cbnz(cond, &branch_not_taken);
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
@@ -1289,7 +1346,7 @@ public:
 			{
 				ptrdiff_t start = GetBuffer()->GetCursorOffset();
 				// TODO Call no_update instead (and check CpuRunning less frequently?)
-				Sub(x2, x28, offsetof(Sh4RCB, cntx));	// 3 ops
+				Ldr(x2, MemOperand(sp, FRAME_FPCB));
 				if (RAM_SIZE == 32_MB)
 					Ubfx(w1, w29, 1, 24);
 				else
@@ -1297,12 +1354,12 @@ public:
 				Ldr(x15, MemOperand(x2, x1, LSL, 3));	// Get block entry point
 				Br(x15);
 				// sadly no any easy way to check this at compile time
-				verify(GetBuffer()->GetCursorOffset() - start == 6 * 4);
+				verify(GetBuffer()->GetCursorOffset() - start == 4 * 4);
 			}
 			else
 			{
 				GenBranch(arm64_no_update);
-				for (int i = 0 ; i < 5; i++)
+				for (int i = 0 ; i < 3; i++)
 					Nop();
 			}
 
@@ -1407,37 +1464,37 @@ public:
 		unwinder.start(codeBuffer.getBase());
 
 		// Save registers
-		Stp(x19, x20, MemOperand(sp, -160, PreIndex));
-		unwinder.allocStack(0, 160);
-		unwinder.saveReg(0, x19, 160);
-		unwinder.saveReg(0, x20, 152);
+		Stp(x19, x20, MemOperand(sp, -FRAME_SIZE, PreIndex));
+		unwinder.allocStack(0, FRAME_SIZE);
+		unwinder.saveReg(0, x19, 176);
+		unwinder.saveReg(0, x20, 168);
 		Stp(x21, x22, MemOperand(sp, 16));
-		unwinder.saveReg(0, x21, 144);
-		unwinder.saveReg(0, x22, 136);
+		unwinder.saveReg(0, x21, 160);
+		unwinder.saveReg(0, x22, 152);
 		Stp(x23, x24, MemOperand(sp, 32));
-		unwinder.saveReg(0, x23, 128);
-		unwinder.saveReg(0, x24, 120);
+		unwinder.saveReg(0, x23, 144);
+		unwinder.saveReg(0, x24, 136);
 		Stp(x25, x26, MemOperand(sp, 48));
-		unwinder.saveReg(0, x25, 112);
-		unwinder.saveReg(0, x26, 104);
+		unwinder.saveReg(0, x25, 128);
+		unwinder.saveReg(0, x26, 120);
 		Stp(x27, x28, MemOperand(sp, 64));
-		unwinder.saveReg(0, x27, 96);
-		unwinder.saveReg(0, x28, 88);
+		unwinder.saveReg(0, x27, 112);
+		unwinder.saveReg(0, x28, 104);
 		Stp(d14, d15, MemOperand(sp, 80));
-		unwinder.saveReg(0, d14, 80);
-		unwinder.saveReg(0, d15, 72);
+		unwinder.saveReg(0, d14, 96);
+		unwinder.saveReg(0, d15, 88);
 		Stp(d8, d9, MemOperand(sp, 96));
-		unwinder.saveReg(0, d8, 64);
-		unwinder.saveReg(0, d9, 56);
+		unwinder.saveReg(0, d8, 80);
+		unwinder.saveReg(0, d9, 72);
 		Stp(d10, d11, MemOperand(sp, 112));
-		unwinder.saveReg(0, d10, 48);
-		unwinder.saveReg(0, d11, 40);
+		unwinder.saveReg(0, d10, 64);
+		unwinder.saveReg(0, d11, 56);
 		Stp(d12, d13, MemOperand(sp, 128));
-		unwinder.saveReg(0, d12, 32);
-		unwinder.saveReg(0, d13, 24);
+		unwinder.saveReg(0, d12, 48);
+		unwinder.saveReg(0, d13, 40);
 		Stp(x29, x30, MemOperand(sp, 144));
-		unwinder.saveReg(0, x29, 16);
-		unwinder.saveReg(0, x30, 8);
+		unwinder.saveReg(0, x29, 32);
+		unwinder.saveReg(0, x30, 24);
 
 		Sub(x0, x0, sizeof(Sh4Context));
 		Label reenterLabel;
@@ -1459,6 +1516,10 @@ public:
 		{
 			// Use x28 as sh4 context pointer
 			Mov(x28, x0);
+			// and x27 as the base of the virtual address space
+			Add(x27, x28, sizeof(Sh4Context));
+			Sub(x1, x28, offsetof(Sh4RCB, cntx));
+			Str(x1, MemOperand(sp, FRAME_FPCB));
 		}
 		Label do_interrupts;
 
@@ -1474,7 +1535,7 @@ public:
 		Cbz(w0, &end_mainloop);
 		if (!mmu_enabled())
 		{
-			Sub(x2, x28, offsetof(Sh4RCB, cntx));
+			Ldr(x2, MemOperand(sp, FRAME_FPCB));
 			if (RAM_SIZE == 32_MB)
 				Ubfx(w1, w29, 1, 24);	// 24+1 bits: 32 MB
 			else if (RAM_SIZE == 16_MB)
@@ -1504,7 +1565,7 @@ public:
 		Ldp(x25, x26, MemOperand(sp, 48));
 		Ldp(x23, x24, MemOperand(sp, 32));
 		Ldp(x21, x22, MemOperand(sp, 16));
-		Ldp(x19, x20, MemOperand(sp, 160, PostIndex));
+		Ldp(x19, x20, MemOperand(sp, FRAME_SIZE, PostIndex));
 		Ret();
 
 		//
@@ -1617,6 +1678,9 @@ public:
 		Str(x1, MemOperand(x28, x0));
 		Ret();
 
+		if (!mmu_enabled())
+			GenMemoryStubs(&writeStoreQueue32Label, &writeStoreQueue64Label);
+
 		FinalizeCode();
 		codeBuffer.advance(GetBuffer()->GetSizeInBytes());
 
@@ -1633,6 +1697,84 @@ public:
 		virtmem::flush_cache(
 			CC_RW2RX(GetBuffer()->GetStartAddress<void*>()), CC_RW2RX(GetBuffer()->GetEndAddress<void*>()),
 			GetBuffer()->GetStartAddress<void*>(), GetBuffer()->GetEndAddress<void*>());
+	}
+
+	void GenMemoryStubs(Label *storeQueue32, Label *storeQueue64)
+	{
+		// Reads. w0: address
+		auto readCall = [this](auto handler) {
+			Str(x30, MemOperand(sp, FRAME_LR));
+			GenCallRuntime(handler);
+			Ldr(x30, MemOperand(sp, FRAME_LR));
+		};
+		for (int i = 0; i < STUB_GREGS; i++)
+		{
+			const Register reg(FIRST_GREG + i, 32);
+			readStub[0][i] = GetCursorAddress<DynaCode *>();
+			readCall(addrspace::read8SX32);
+			Mov(reg, w0);
+			Ret();
+			readStub[1][i] = GetCursorAddress<DynaCode *>();
+			readCall(addrspace::read16SX32);
+			Mov(reg, w0);
+			Ret();
+			readStub[2][i] = GetCursorAddress<DynaCode *>();
+			readCall(addrspace::read32);
+			Mov(reg, w0);
+			Ret();
+
+			// Writes. The handler returns directly to the block.
+			writeStub[0][i] = GetCursorAddress<DynaCode *>();
+			Uxtb(w1, reg);
+			GenBranchRuntime(addrspace::write8);
+			writeStub[1][i] = GetCursorAddress<DynaCode *>();
+			Uxth(w1, reg);
+			GenBranchRuntime(addrspace::write16);
+			writeStub[2][i] = GetCursorAddress<DynaCode *>();
+			Mov(w1, reg);
+			GenBranchRuntime(addrspace::write32);
+			sqStub[i] = GetCursorAddress<DynaCode *>();
+			Mov(w1, reg);
+			B(storeQueue32);
+		}
+		for (int i = 0; i < STUB_FREGS; i++)
+		{
+			const VRegister reg(FIRST_FREG + i, 32);
+			readStubF[i] = GetCursorAddress<DynaCode *>();
+			readCall(addrspace::read32);
+			Fmov(reg, w0);
+			Ret();
+			writeStubF[i] = GetCursorAddress<DynaCode *>();
+			Fmov(w1, reg);
+			GenBranchRuntime(addrspace::write32);
+			sqStubF[i] = GetCursorAddress<DynaCode *>();
+			Fmov(w1, reg);
+			B(storeQueue32);
+
+			for (int j = 0; j < STUB_FREGS; j++)
+			{
+				const VRegister reg2(FIRST_FREG + j, 32);
+				readStub64[i][j] = GetCursorAddress<DynaCode *>();
+				if (i == j)
+					// can't happen
+					continue;
+				readCall(addrspace::read64);
+				Fmov(reg, w0);
+				Lsr(x0, x0, 32);
+				Fmov(reg2, w0);
+				Ret();
+				writeStub64[i][j] = GetCursorAddress<DynaCode *>();
+				Fmov(w1, reg);
+				Fmov(w2, reg2);
+				Orr(x1, x1, Operand(x2, LSL, 32));
+				GenBranchRuntime(addrspace::write64);
+				sqStub64[i][j] = GetCursorAddress<DynaCode *>();
+				Fmov(w1, reg);
+				Fmov(w2, reg2);
+				Orr(x1, x1, Operand(x2, LSL, 32));
+				B(storeQueue64);
+			}
+		}
 	}
 
 	void GenWriteStoreQueue(u32 size)
@@ -1751,6 +1893,9 @@ private:
 		if (GenReadMemoryImmediate(op))
 			return;
 
+		if (optimise && GenReadMemoryDirect(op))
+			return;
+
 		GenMemAddr(op, &w0);
 		genMmuLookup(op, 0);
 
@@ -1761,6 +1906,23 @@ private:
 			host_reg_to_shil_param(op.rd, w0);
 		else
 			host_reg_to_shil_param(op.rd, x0);
+	}
+
+	// Return an operand for a known guest memory location. Uses reg as a scratch register.
+	MemOperand GenHostAddress(const Register& reg, void *ptr, bool pair = false)
+	{
+		const uintptr_t offset = (uintptr_t)ptr - ((uintptr_t)&sh4ctx + sizeof(Sh4Context));
+		if (!mmu_enabled() && addrspace::virtmemEnabled() && offset < 512_MB)
+		{
+			// Avoid literals: they waste data cache
+			Mov(reg, offset);
+			if (!pair)
+				return MemOperand(x27, reg);
+			Add(reg, x27, reg);
+		}
+		else
+			Ldr(reg, reinterpret_cast<uintptr_t>(ptr));	// faster than Mov
+		return MemOperand(reg);
 	}
 
 	bool GenReadMemoryImmediate(const shil_opcode& op)
@@ -1775,28 +1937,28 @@ private:
 
 		if (isram)
 		{
-			Ldr(x1, reinterpret_cast<uintptr_t>(ptr));	// faster than Mov
+			const MemOperand mem = GenHostAddress(x1, ptr, op.size == 8 && regalloc.IsAllocAny(op.rd));
 			if (regalloc.IsAllocAny(op.rd))
 			{
 				switch (op.size)
 				{
 				case 1:
-					Ldrsb(regalloc.MapRegister(op.rd), MemOperand(x1));
+					Ldrsb(regalloc.MapRegister(op.rd), mem);
 					break;
 
 				case 2:
-					Ldrsh(regalloc.MapRegister(op.rd), MemOperand(x1));
+					Ldrsh(regalloc.MapRegister(op.rd), mem);
 					break;
 
 				case 4:
 					if (op.rd.is_r32f())
-						Ldr(regalloc.MapVRegister(op.rd), MemOperand(x1));
+						Ldr(regalloc.MapVRegister(op.rd), mem);
 					else
-						Ldr(regalloc.MapRegister(op.rd), MemOperand(x1));
+						Ldr(regalloc.MapRegister(op.rd), mem);
 					break;
 
 				case 8:
-					Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
+					Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), mem);
 					break;
 
 				default:
@@ -1809,19 +1971,19 @@ private:
 				switch (op.size)
 				{
 				case 1:
-					Ldrsb(w1, MemOperand(x1));
+					Ldrsb(w1, mem);
 					break;
 
 				case 2:
-					Ldrsh(w1, MemOperand(x1));
+					Ldrsh(w1, mem);
 					break;
 
 				case 4:
-					Ldr(w1, MemOperand(x1));
+					Ldr(w1, mem);
 					break;
 
 				case 8:
-					Ldr(x1, MemOperand(x1));
+					Ldr(x1, mem);
 					break;
 
 				default:
@@ -1892,6 +2054,102 @@ private:
 		return true;
 	}
 
+	// Fast accesses from/to the allocated registers, without padding.
+	// 32-bit and less:			64-bit:
+	//   ubfx x1, xA, #0, #29	  ubfx x1, xA, #0, #29
+	//   ldr/str rD, [x27, x1]	  add x1, x27, x1
+	//							  ldp/stp s1, s2, [x1]
+	// If the access faults, rewriteDirect() turns it into:
+	//   mov w0, wA				  mov w0, wA
+	//   bl <stub>				  bl <stub>
+	//							  nop
+	bool GenReadMemoryDirect(const shil_opcode& op)
+	{
+		if (mmu_enabled() || !addrspace::virtmemEnabled())
+			return false;
+		if (op.size == 8)
+		{
+			if (!regalloc.IsAllocf(op.rd) || op.rd.count() != 2)
+				return false;
+		}
+		else if (op.size == 4 ? !regalloc.IsAllocAny(op.rd) : !regalloc.IsAllocg(op.rd))
+			return false;
+
+		const Register& addr = GenMemAddr(op);
+		Ubfx(x1, addr.X(), 0, 29);
+		switch (op.size)
+		{
+		case 1:
+			Ldrsb(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			break;
+		case 2:
+			Ldrsh(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			break;
+		case 4:
+			if (regalloc.IsAllocf(op.rd))
+				Ldr(regalloc.MapVRegister(op.rd), MemOperand(x27, x1));
+			else
+				Ldr(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			break;
+		case 8:
+			Add(x1, x27, x1);
+			Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
+			break;
+		default:
+			die("Invalid size");
+		}
+		return true;
+	}
+
+	bool GenWriteMemoryDirect(const shil_opcode& op)
+	{
+		if (mmu_enabled() || !addrspace::virtmemEnabled())
+			return false;
+		if (op.size == 8)
+		{
+			if (!regalloc.IsAllocf(op.rs2) || op.rs2.count() != 2)
+				return false;
+		}
+		else if (op.size == 4 ? !regalloc.IsAllocAny(op.rs2) : !regalloc.IsAllocg(op.rs2))
+			return false;
+
+		const Register& addr = GenMemAddr(op);
+		Ubfx(x1, addr.X(), 0, 29);
+		switch (op.size)
+		{
+		case 1:
+			Strb(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			break;
+		case 2:
+			Strh(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			break;
+		case 4:
+			if (regalloc.IsAllocf(op.rs2))
+				Str(regalloc.MapVRegister(op.rs2), MemOperand(x27, x1));
+			else
+				Str(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			break;
+		case 8:
+			Add(x1, x27, x1);
+			Stp(regalloc.MapVRegister(op.rs2, 0), regalloc.MapVRegister(op.rs2, 1), MemOperand(x1));
+			break;
+		default:
+			die("Invalid size");
+		}
+		return true;
+	}
+
+	void GenDirectCall(int addrReg, DynaCode *stub, bool pair)
+	{
+		if (addrReg == 0)
+			Nop();
+		else
+			Mov(w0, Register(addrReg, 32));
+		GenCall(stub);
+		if (pair)
+			Nop();
+	}
+
 	bool GenReadMemoryFast(const shil_opcode& op, size_t opid)
 	{
 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
@@ -1931,6 +2189,9 @@ private:
 	void GenWriteMemory(const shil_opcode& op, size_t opid, bool optimise)
 	{
 		if (GenWriteMemoryImmediate(op))
+			return;
+
+		if (optimise && GenWriteMemoryDirect(op))
 			return;
 
 		GenMemAddr(op, &w0);
@@ -1982,23 +2243,23 @@ private:
 			else
 				die("Invalid rs2 param");
 
-			Ldr(x0, reinterpret_cast<uintptr_t>(ptr));
+			const MemOperand mem = GenHostAddress(x0, ptr);
 			switch (op.size)
 			{
 			case 1:
-				Strb(reg2, MemOperand(x0));
+				Strb(reg2, mem);
 				break;
 
 			case 2:
-				Strh(reg2, MemOperand(x0));
+				Strh(reg2, mem);
 				break;
 
 			case 4:
-				Str(reg2, MemOperand(x0));
+				Str(reg2, mem);
 				break;
 
 			case 8:
-				Str(reg2, MemOperand(x0));
+				Str(reg2, mem);
 				break;
 
 			default:
@@ -2381,6 +2642,11 @@ public:
 			return false;
 		jitWriteProtect(*codeBuffer, false);
 		u32 armv8_op = *code_ptr;
+		if (rewriteDirect(context, code_ptr, armv8_op))
+		{
+			jitWriteProtect(*codeBuffer, true);
+			return true;
+		}
 		bool is_read = false;
 		u32 size = 0;
 		bool found = false;
@@ -2402,7 +2668,7 @@ public:
 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
 		if (is_read)
 			assembler->GenReadMemorySlow(size);
-		else if (!is_read && size >= 4 && (context.x0 >> 26) == 0x38)
+		else if (!is_read && size >= 4 && (context.x[0] >> 26) == 0x38)
 			assembler->GenWriteStoreQueue(size);
 		else
 			assembler->GenWriteMemorySlow(size);
@@ -2415,6 +2681,98 @@ public:
 	}
 
 private:
+	// Rewrite the accesses generated by GenReadMemoryDirect() and GenWriteMemoryDirect()
+	bool rewriteDirect(host_context_t &context, u32 *code_ptr, u32 armv8_op)
+	{
+		const int rt = armv8_op & 31;
+		DynaCode *stub = nullptr;
+		bool pair = false;
+		bool write32 = false;
+		DynaCode *storeQueueStub = nullptr;
+
+		if ((armv8_op & 0xFFBF83E0) == 0x2D000020)
+		{
+			// ldp/stp s1, s2, [x1]
+			const int r1 = rt - FIRST_FREG;
+			const int r2 = ((armv8_op >> 10) & 31) - FIRST_FREG;
+			if (r1 < 0 || r1 >= STUB_FREGS || r2 < 0 || r2 >= STUB_FREGS || r1 == r2)
+				return false;
+			pair = true;
+			if (armv8_op & 0x00400000)
+				stub = readStub64[r1][r2];
+			else
+			{
+				stub = writeStub64[r1][r2];
+				storeQueueStub = sqStub64[r1][r2];
+				write32 = true;
+			}
+		}
+		else
+		{
+			// Rn = x27, Rm = x1, no shift
+			constexpr u32 OPERANDS = 0x00016B60;
+			if ((armv8_op & 0x001FFFE0) != OPERANDS)
+				return false;
+			const int greg = rt - FIRST_GREG;
+			const int freg = rt - FIRST_FREG;
+			const bool gvalid = greg >= 0 && greg < STUB_GREGS;
+			const bool fvalid = freg >= 0 && freg < STUB_FREGS;
+			switch (armv8_op & 0xFFE00000)
+			{
+			case 0x38E00000:	// ldrsb w
+				if (gvalid) stub = readStub[0][greg];
+				break;
+			case 0x78E00000:	// ldrsh w
+				if (gvalid) stub = readStub[1][greg];
+				break;
+			case 0xB8600000:	// ldr w
+				if (gvalid) stub = readStub[2][greg];
+				break;
+			case 0xBC600000:	// ldr s
+				if (fvalid) stub = readStubF[freg];
+				break;
+			case 0x38200000:	// strb
+				if (gvalid) stub = writeStub[0][greg];
+				break;
+			case 0x78200000:	// strh
+				if (gvalid) stub = writeStub[1][greg];
+				break;
+			case 0xB8200000:	// str w
+				if (gvalid)
+				{
+					stub = writeStub[2][greg];
+					storeQueueStub = sqStub[greg];
+					write32 = true;
+				}
+				break;
+			case 0xBC200000:	// str s
+				if (fvalid)
+				{
+					stub = writeStubF[freg];
+					storeQueueStub = sqStubF[freg];
+					write32 = true;
+				}
+				break;
+			}
+		}
+		if (stub == nullptr)
+			return false;
+
+		u32 *code_rewrite = code_ptr - (pair ? 2 : 1);
+		// ubfx x1, xA, #0, #29
+		verify((*code_rewrite & 0xFFFFFC1F) == 0xD3407001);
+		const int addrReg = (*code_rewrite >> 5) & 31;
+		if (write32 && ((u32)context.x[addrReg] >> 26) == 0x38)
+			stub = storeQueueStub;
+
+		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_rewrite);
+		assembler.GenDirectCall(addrReg, stub, pair);
+		assembler.Finalize(true);
+		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);
+
+		return true;
+	}
+
 	Arm64Assembler* compiler = nullptr;
 	bool restarting = false;
 	Sh4Context *sh4ctx = nullptr;

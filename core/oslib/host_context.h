@@ -19,6 +19,6 @@ struct host_context_t {
 #elif HOST_CPU == CPU_ARM
 	u32 reg[15];
 #elif HOST_CPU == CPU_ARM64
-	u64 x0;
+	u64 x[31];
 #endif
 };
