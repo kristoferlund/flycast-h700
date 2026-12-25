@@ -74,6 +74,34 @@ const u32 SrcBlendGL[] =
 
 PipelineShader* CurrentShader;
 
+// Draw some of the indices of the current context.
+// The range of vertices is given to the driver because some of them (panfrost) otherwise read back all the indices
+// from uncached memory for each draw call.
+static void drawElements(GLenum mode, u32 first, u32 count)
+{
+	const GLvoid *offset = (const GLvoid *)(uintptr_t)(gl.get_index_size() * first);
+#ifndef GLES2
+	if (gl.gl_major >= 3 && count != 0)
+	{
+		const u32 *idx = &gl.rendContext->idx[first];
+		// Primitive restart is ~0: ignored by min, and becomes 0 when incremented so ignored by max
+		u32 min = ~0u;
+		u32 max = 0;
+		for (u32 i = 0; i < count; i++)
+		{
+			min = std::min(min, idx[i]);
+			max = std::max(max, idx[i] + 1);
+		}
+		if (max == 0)
+			return;
+		glDrawRangeElements(mode, min, max - 1, count, gl.index_type, offset);
+	}
+	else
+#endif
+		glDrawElements(mode, count, gl.index_type, offset);
+	glCheck();
+}
+
 void SetCull(u32 CullMode)
 {
 	if (CullModes[CullMode] == GL_NONE)
@@ -302,8 +330,7 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 			// depthFunc = never
 			continue;
 		SetGPState<Type,SortingEnabled>(params);
-		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
-				(GLvoid*)(gl.get_index_size() * params->first)); glCheck();
+		drawElements(GL_TRIANGLE_STRIP, params->first, params->count);
 	}
 }
 
@@ -320,8 +347,7 @@ static void drawSorted(int first, int count, bool multipass)
 	{
 		const PolyParam* params = &gl.rendContext->global_param_tr[gl.rendContext->sortedTriangles[p].polyIndex];
 		SetGPState<ListType_Translucent,true>(params);
-		glDrawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].count, gl.index_type,
-				(GLvoid*)(gl.get_index_size() * gl.rendContext->sortedTriangles[p].first));
+		drawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].first, gl.rendContext->sortedTriangles[p].count);
 	}
 
 	if (multipass && config::TranslucentPolygonDepthMask)
@@ -349,8 +375,7 @@ static void drawSorted(int first, int count, bool multipass)
 
 				SetCull(params->isp.CullMode ^ 1);
 
-				glDrawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].count, gl.index_type,
-						(GLvoid*)(gl.get_index_size() * gl.rendContext->sortedTriangles[p].first));
+				drawElements(GL_TRIANGLES, gl.rendContext->sortedTriangles[p].first, gl.rendContext->sortedTriangles[p].count);
 			}
 		}
 		glcache.StencilMask(0xFF);

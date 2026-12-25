@@ -938,6 +938,20 @@ void rglDrawArrays(GLenum mode, GLint first, GLsizei count)
 }
 
 /*
+ * Core in:
+ * OpenGL    : 1.2
+ * OpenGLES  : 3.0
+ */
+void rglDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices)
+{
+#if !defined(HAVE_OPENGLES) || defined(HAVE_OPENGLES3)
+   glDrawRangeElements(mode, start, end, count, type, indices);
+#else
+   glDrawElements(mode, count, type, indices);
+#endif
+}
+
+/*
  *
  * Core in:
  * OpenGL    : 1.1
