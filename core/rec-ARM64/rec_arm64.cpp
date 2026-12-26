@@ -127,6 +127,11 @@ static constexpr int FRAME_SIZE = 176;
 static constexpr int FRAME_LR = 160;
 static constexpr int FRAME_FPCB = 168;
 
+// Holds Sh4Context::cycle_counter when the mmu is disabled. The value in the context is updated before calling
+// a function and read back after, since it may use it (timers) or change it (Sh4Interpreter::Stop() when a register
+// write ends the frame).
+#define CYCLES_REG w26
+
 static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
 {
 #ifdef TARGET_IPHONE
@@ -322,12 +327,16 @@ public:
 		Label sched_call;
 		Label cycles_remaining;
 		const ptrdiff_t prologueOffset = GetBuffer()->GetCursorOffset();
-		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Tbnz(w1, 31, &sched_call);
+		if (mmu_enabled())
+			Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		// Without mmu, the cycle counter stays in a register between blocks
+		const Register cycles = mmu_enabled() ? w1 : CYCLES_REG;
+		Tbnz(cycles, 31, &sched_call);
 		Bind(&cycles_remaining);
 
-		Sub(w1, w1, block->guest_cycles);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Sub(cycles, cycles, block->guest_cycles);
+		if (mmu_enabled())
+			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
@@ -834,7 +843,9 @@ public:
 					else
 					{
 						Ldr(x9, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+						SaveCycles();
 						Blr(x9);
+						LoadCycles();
 					}
 					Bind(&not_sqw);
 				}
@@ -1058,8 +1069,8 @@ public:
 		Bind(&sched_call);
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
-		Mov(w1, w0);
-		const ptrdiff_t returnOffset = GetBuffer()->GetCursorOffset();
+		if (mmu_enabled())
+			Mov(w1, w0);
 		B(&cycles_remaining);
 		if (force_checks && block->tracked)
 		{
@@ -1067,59 +1078,36 @@ public:
 			rbi->checkOffset = (u32)GetBuffer()->GetCursorOffset();
 			CheckBlock(true, block);
 			// This replaces the first instruction
-			Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-			b(-((ptrdiff_t)GetBuffer()->GetCursorOffset() / kInstructionSize - 1));
+			Tbnz(CYCLES_REG, 31, &sched_call);
+			B(&cycles_remaining);
 		}
 
 		FinalizeCode();
 		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
-			ScheduleBlock(prologueOffset, block->relink_offset, returnOffset);
+			ScheduleBlock(prologueOffset, block->relink_offset);
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
 	}
 
-	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd, ptrdiff_t returnOffset)
+	void SaveCycles()
+	{
+		if (!mmu_enabled())
+			Str(CYCLES_REG, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void LoadCycles()
+	{
+		if (!mmu_enabled())
+			Ldr(CYCLES_REG, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd)
 	{
 		u32 *prologue = GetBuffer()->GetOffsetAddress<u32 *>(prologueOffset);
-		// The prologue is ldr w1 / tbnz / sub / str. The body starts after the tbnz
-		u32 *body = prologue + 2;
 		u32 *end = GetBuffer()->GetOffsetAddress<u32 *>(bodyEnd);
-		verify((prologue[1] & 0xFF00001F) == 0x37000001);
-		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr));
-		scheduler.run(body, end);
-
-		// Move up to 2 loads of guest registers between the load of the cycle counter and the test.
-		// The host registers they use are preserved when the test calls the scheduler.
-		int moved = 0;
-		for (u32 *p = body; p < end && p < body + 10 && moved < 2; p++)
-		{
-			bool independent = true;
-			for (u32 *q = prologue + 1 + moved + 1; q < p && independent; q++)
-				independent = scheduler.independent(*q, *p);
-			if (!independent)
-			{
-				// the scheduler doesn't know this instruction or it's needed
-				if (!scheduler.isKnown(*p))
-					break;
-				continue;
-			}
-			if (!scheduler.isKnown(*p))
-				break;
-			if (!scheduler.isStateLoad(*p))
-				continue;
-			u32 *dest = prologue + 1 + moved;
-			std::rotate(dest, p, p + 1);
-			moved++;
-		}
-		if (moved > 0)
-		{
-			// Fix the offset of the test and the return branch
-			u32& test = prologue[1 + moved];
-			test = (test & ~(0x3FFF << 5)) | ((((test >> 5) & 0x3FFF) - moved) & 0x3FFF) << 5;
-			u32& ret = *GetBuffer()->GetOffsetAddress<u32 *>(returnOffset);
-			verify((ret & 0xFC000000) == 0x14000000);
-			ret = (ret & 0xFC000000) | ((ret + moved) & 0x03FFFFFF);
-		}
+		// The body starts after the tbnz
+		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr), CYCLES_REG.GetCode());
+		scheduler.run(prologue + 1, end);
 	}
 
 	void canonStart(const shil_opcode *op)
@@ -1590,8 +1578,10 @@ public:
 		//
 		// void arm64_no_update()
 		//
+		LoadCycles();
 		Bind(&no_update);				// next_pc _MUST_ be on w29
 
+		SaveCycles();
 		Ldr(w0, MemOperand(x28, offsetof(Sh4Context, CpuRunning)));
 		Cbz(w0, &end_mainloop);
 		if (!mmu_enabled())
@@ -1632,12 +1622,20 @@ public:
 		//
 		// int arm64_intc_sched(u32 pc, u32 cycle_counter)
 		//
-		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter
+		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter if mmu
 
 		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
 		// Add timeslice to cycle counter
-		Add(w1, w1, SH4_TIMESLICE);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (mmu_enabled())
+		{
+			Add(w1, w1, SH4_TIMESLICE);
+			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		}
+		else
+		{
+			Add(CYCLES_REG, CYCLES_REG, SH4_TIMESLICE);
+			SaveCycles();
+		}
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
 		Cbz(w0, &end_mainloop);
 		Mov(x29, lr);				// Save link register in case we return
@@ -1647,7 +1645,8 @@ public:
 			GenCallRuntime(idle_updateSystem);
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (mmu_enabled())
+			Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Ret();
 
 		Bind(&do_interrupts);
@@ -1958,6 +1957,7 @@ private:
 	template <typename R, typename... P>
 	void GenCallRuntime(R (*function)(P...))
 	{
+		SaveCycles();
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
@@ -1971,6 +1971,7 @@ private:
 			BindToOffset(&function_label, offset);
 			Bl(&function_label);
 		}
+		LoadCycles();
 	}
 
 	void GenCall(DynaCode *function)
@@ -1986,6 +1987,19 @@ private:
    template <typename R, typename... P>
 	void GenBranchRuntime(R (*target)(P...), Condition cond = al)
 	{
+		if (!mmu_enabled())
+		{
+			// Can't be a simple branch since the cycle counter must be reloaded
+			Label skip;
+			if (cond != al)
+				B(&skip, InvertCondition(cond));
+			Str(x30, MemOperand(sp, FRAME_LR));
+			GenCallRuntime(target);
+			Ldr(x30, MemOperand(sp, FRAME_LR));
+			Ret();
+			Bind(&skip);
+			return;
+		}
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(target) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
@@ -2669,8 +2683,8 @@ private:
 	std::vector<const VRegister*> call_fregs;
 	Arm64RegAlloc regalloc;
 	RuntimeBlockInfo* block = NULL;
-	const int read_memory_rewrite_size = 5;	// ubfx, add, ldr for fast access. calling a handler can use more than 3 depending on offset
-	const int write_memory_rewrite_size = 5; // ubfx, add, str
+	const int read_memory_rewrite_size = 7;	// ubfx, add, ldr for fast access. calling a handler can use more than 3 depending on offset
+	const int write_memory_rewrite_size = 7; // ubfx, add, str
 	Sh4Context& sh4ctx;
 	Sh4CodeBuffer& codeBuffer;
 };

@@ -19,8 +19,9 @@ class Arm64Scheduler
 {
 public:
 	// guestStateStart, guestStateEnd: range of offsets from x28 that memory handlers don't use
-	Arm64Scheduler(u32 guestStateStart, u32 guestStateEnd)
-		: stateStart(guestStateStart), stateEnd(guestStateEnd) {}
+	// cyclesReg: register that must be up to date when a memory handler is called
+	Arm64Scheduler(u32 guestStateStart, u32 guestStateEnd, u32 cyclesReg)
+		: stateStart(guestStateStart), stateEnd(guestStateEnd), handlerReads(gpr(cyclesReg)) {}
 
 	// Reorder the instructions in [start, end)
 	void run(u32 *start, u32 *end)
@@ -57,11 +58,14 @@ public:
 			Node node;
 			if (i + 1 < count && !target[i + 1] && decodeGuestPair(start + i, node))
 			{
+				node.reads |= handlerReads;
 				nodes.push_back(node);
 				i += 2;
 			}
 			else if (decode(start[i], node))
 			{
+				if (node.clobbers != 0)
+					node.reads |= handlerReads;
 				nodes.push_back(node);
 				i++;
 			}
@@ -75,36 +79,12 @@ public:
 		schedule(segment);
 	}
 
-	// If this is a load of a guest register from the context to a callee-saved register, returns true
-	bool isStateLoad(u32 code) const
-	{
-		Node node;
-		if (!decode(code, node) || node.mem != Context || node.store || node.offset < stateStart
-				|| node.offset + node.size > stateEnd)
-			return false;
-		return (node.writes & ~CalleeSaved) == 0;
-	}
-
-	bool isKnown(u32 code) const
-	{
-		Node node;
-		return decode(code, node);
-	}
-
-	// True if the order of these two instructions doesn't matter
-	bool independent(u32 first, u32 second) const
-	{
-		Node a, b;
-		return decode(first, a) && decode(second, b) && !depends(a, b);
-	}
-
 private:
 	enum MemType { None, Context, Guest, Other };
 	enum Unit { Alu, Memory, Float };
 
 	static constexpr size_t MaxNodes = 64;
 	static constexpr u64 Scratch = 0x4007FFFFull | (0xFFFF00FFull << 32);	// x0-x18, x30, v0-v7, v16-v31
-	static constexpr u64 CalleeSaved = 0x07F80000ull | (0x0000FF00ull << 32);	// w19-w26, v8-v15
 
 	struct Node
 	{
@@ -582,6 +562,7 @@ private:
 
 	const u32 stateStart;
 	const u32 stateEnd;
+	const u64 handlerReads;
 	std::vector<Node> nodes;
 	signed char distances[MaxNodes][MaxNodes];
 };

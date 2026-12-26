@@ -18,6 +18,7 @@
  */
 #pragma once
 #include "hw/sh4/dyna/ssa_regalloc.h"
+#include "hw/sh4/modules/mmu.h"
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
 
@@ -33,6 +34,8 @@ enum eFReg {
 };
 
 static eReg alloc_regs[] = { W19, W20, W21, W22, W23, W24, W25, W26, (eReg)-1 };
+// w26 is the cycle counter
+static eReg alloc_regs_nommu[] = { W19, W20, W21, W22, W23, W24, W25, (eReg)-1 };
 static eFReg alloc_fregs[] = { S8, S9, S10, S11, S12, S13, S14, S15, (eFReg)-1 };
 
 class Arm64Assembler;
@@ -43,7 +46,7 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
 
 	void DoAlloc(RuntimeBlockInfo* block)
 	{
-		RegAlloc::DoAlloc(block, alloc_regs, alloc_fregs);
+		RegAlloc::DoAlloc(block, mmu_enabled() ? alloc_regs : alloc_regs_nommu, alloc_fregs);
 	}
 
 	void Preload(u32 reg, eReg nreg) override;
