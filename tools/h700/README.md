@@ -46,5 +46,5 @@ Start each emulator in its own container if several run at once with an older co
 
 ## Make a release
 
-Push a tag: `git tag -a h700-1.1 -m "..." && git push origin h700-1.1`. GitHub Actions (`.github/workflows/h700.yml`) then builds the core and
-makes a release with the core, its complete source and the hashes. It takes about 5 minutes. `packaging/h700/build.sh` is the same build.
+Push a tag: `git tag -a libretro-1.2 -m "..." && git push origin libretro-1.2`. GitHub Actions (`.github/workflows/libretro.yml`) then builds the
+core for x86_64 and aarch64, and makes a release with both, their complete source and the hashes. It takes about 5 minutes. `packaging/h700/build.sh` is the same build.

@@ -1,0 +1,79 @@
+# Builds the libretro core for PCs (x86_64) and Allwinner H700 handhelds (aarch64).
+# A tag libretro-<version> also makes a GitHub release with both.
+name: Libretro core
+
+on:
+  push:
+    tags:
+      - 'libretro-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { machine: aarch64, runner: ubuntu-24.04-arm }
+          - { machine: x86_64, runner: ubuntu-24.04 }
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.runner }}
+    # Pinned, so that the compiler doesn't change
+    container: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+    steps:
+      - name: Install the build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake g++ git libegl-dev libgl-dev libgles-dev make python3
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#libretro-}"; else version=dev; fi
+          packaging/h700/build.sh "$version" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.machine }}
+          path: dist/
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+
+      - name: Collect the files
+        run: |
+          cmp in/aarch64/*-source.tar.gz in/x86_64/*-source.tar.gz # both cores come from the same source
+          mkdir dist
+          mv in/aarch64/* dist/
+          mv in/x86_64/*-x86_64.tar.gz dist/
+          cd dist && sha256sum *.tar.gz | tee SHA256SUMS
+
+      # Proves that the files come from this workflow and commit: gh attestation verify <file> -R <repository>
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Flycast libretro core ${GITHUB_REF_NAME#libretro-}" --notes-file packaging/h700/RELEASE.md

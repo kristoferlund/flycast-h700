@@ -1,6 +1,6 @@
 > [!NOTE]
 > **This is a fork of [Flycast](https://github.com/flyinghead/flycast), made faster for Allwinner H700 handhelds** (Anbernic RG35XX and
-> RG40XX families: four Cortex-A53 cores at 1.4 GHz and a Mali-G31). The work is in the `h700` branch and is based on upstream commit `b515623`.
+> RG40XX families: four Cortex-A53 cores at 1.4 GHz and a Mali-G31). It also runs on ordinary 64-bit PCs. The work is in the `h700` branch and is based on upstream commit `b515623`.
 > It is not an official Flycast build, so please do not report problems with it to the Flycast project.
 
 ## What this fork changes
@@ -28,10 +28,14 @@ sound were the same as upstream at every checkpoint. Sonic Adventure is the only
 | **Cheaper scheduler and sound mixer** | Any device |
 | **Reliability:** fixes for hangs and crashes when a game stops, and memory cards saved at once | Any device |
 
-Nothing checks for an H700, so other devices use the same optimizations where the table says so. The speed has only been measured on the
-H700, and the other platforms of Flycast have not been built or tested with these changes.
+Nothing checks for an H700, so other devices use the same optimizations where the table says so.
 
-**Download:** the ready-made libretro core is in the [releases](https://github.com/kristoferlund/flycast-h700/releases). To add it to Romakase, see
+**On a PC** (x86_64 Linux), the gain is mostly reliability: in the player of Romakase, the Flycast package of Arch Linux hung when a game
+stopped, and this fork did not. Picture and sound were the same as with that package at all 60 checkpoints of a 1,500-frame run. This was
+tested on emulated PC hardware, not yet on a real PC. Windows, macOS, Android and the other platforms of Flycast have not been built or
+tested with these changes.
+
+**Download:** the ready-made libretro cores for PCs and H700 handhelds are in the [releases](https://github.com/kristoferlund/flycast-h700/releases). To add it to Romakase, see
 [packaging/h700/ROMAKASE.md](packaging/h700/ROMAKASE.md).
 
 Measurements, settings for frontends and test tools: [tools/h700/README.md](tools/h700/README.md).
