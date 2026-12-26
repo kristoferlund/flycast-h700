@@ -190,6 +190,8 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 		static FILE *f = getenv("JIT_DUMP") ? fopen(getenv("JIT_DUMP"), "w") : nullptr;
 		if (f != nullptr)
 		{
+			if (ftell(f) == 0)
+				fprintf(f, "BASE %p\n", CodeCache);
 			fprintf(f, "BLOCK %x %x %08x cyc %d ops %d type %d chk %d\n", (u32)((u8 *)rbi->code - CodeCache), rbi->host_code_size,
 					rbi->vaddr, rbi->guest_cycles, rbi->guest_opcodes, rbi->BlockType, block_check);
 			for (const auto& op : rbi->oplist)
