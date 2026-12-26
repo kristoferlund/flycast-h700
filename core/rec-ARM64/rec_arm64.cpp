@@ -92,6 +92,10 @@ static DynaCode *writeStub[3][STUB_GREGS];
 static DynaCode *writeStubF[STUB_FREGS];
 static DynaCode *writeStub64[STUB_FREGS][STUB_FREGS];
 static DynaCode *sqStub[STUB_GREGS];
+// With a full address space, an access is a single instruction and it's replaced by a call to one of these.
+// They take the address in any register: w0 or w19-w26.
+enum DirectAccess { DA_Read8, DA_Read16, DA_Read32, DA_ReadF, DA_Write8, DA_Write16, DA_Write32, DA_WriteF, DA_Sq, DA_SqF, DA_Count };
+static DynaCode *directStub[DA_Count][STUB_GREGS + 1][STUB_GREGS];
 static DynaCode *sqStubF[STUB_FREGS];
 static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
 
@@ -1779,6 +1783,57 @@ public:
 				B(storeQueue64);
 			}
 		}
+		if (!addrspace::fullSpace)
+			return;
+		static_assert(STUB_GREGS == STUB_FREGS);
+		for (int access = 0; access < DA_Count; access++)
+			for (int a = 0; a <= STUB_GREGS; a++)
+				for (int v = 0; v < STUB_GREGS; v++)
+				{
+					const Register addr(a == 0 ? 0 : FIRST_GREG + a - 1, 32);
+					DynaCode *stub = nullptr;
+					switch (access)
+					{
+					case DA_Read8:
+					case DA_Read16:
+					case DA_Read32:
+						stub = readStub[access - DA_Read8][v];
+						break;
+					case DA_ReadF:
+						stub = readStubF[v];
+						break;
+					case DA_Write8:
+					case DA_Write16:
+					case DA_Write32:
+						stub = writeStub[access - DA_Write8][v];
+						break;
+					case DA_Sq:
+						stub = writeStub[2][v];
+						break;
+					case DA_WriteF:
+					case DA_SqF:
+						stub = writeStubF[v];
+						break;
+					}
+					directStub[access][a][v] = GetCursorAddress<DynaCode *>();
+					if (access == DA_Sq || access == DA_SqF)
+					{
+						Label notStoreQueue;
+						Lsr(w1, addr, 26);
+						Cmp(w1, 0x38);
+						B(&notStoreQueue, ne);
+						And(x1, addr.X(), 0x3f);
+						if (access == DA_Sq)
+							Str(Register(FIRST_GREG + v, 32), MemOperand(x28, x1));
+						else
+							Str(VRegister(FIRST_FREG + v, 32), MemOperand(x28, x1));
+						Ret();
+						Bind(&notStoreQueue);
+					}
+					if (a != 0)
+						Mov(w0, addr);
+					GenBranch(stub);
+				}
 	}
 
 	void GenWriteStoreQueue(u32 size)
@@ -2080,23 +2135,31 @@ private:
 			return false;
 
 		const Register& addr = GenMemAddr(op);
-		Ubfx(x1, addr.X(), 0, 29);
+		// Without the region bits, unless the whole guest address space is mapped
+		MemOperand mem(x27, x1);
+		if (addrspace::fullSpace)
+			mem = MemOperand(x27, addr, UXTW);
+		else
+			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
 		{
 		case 1:
-			Ldrsb(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			Ldrsb(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 2:
-			Ldrsh(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			Ldrsh(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 4:
 			if (regalloc.IsAllocf(op.rd))
-				Ldr(regalloc.MapVRegister(op.rd), MemOperand(x27, x1));
+				Ldr(regalloc.MapVRegister(op.rd), mem);
 			else
-				Ldr(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+				Ldr(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 8:
-			Add(x1, x27, x1);
+			if (addrspace::fullSpace)
+				Add(x1, x27, Operand(addr, UXTW));
+			else
+				Add(x1, x27, x1);
 			Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
 			break;
 		default:
@@ -2118,23 +2181,31 @@ private:
 			return false;
 
 		const Register& addr = GenMemAddr(op);
-		Ubfx(x1, addr.X(), 0, 29);
+		// Without the region bits, unless the whole guest address space is mapped
+		MemOperand mem(x27, x1);
+		if (addrspace::fullSpace)
+			mem = MemOperand(x27, addr, UXTW);
+		else
+			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
 		{
 		case 1:
-			Strb(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			Strb(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 2:
-			Strh(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			Strh(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 4:
 			if (regalloc.IsAllocf(op.rs2))
-				Str(regalloc.MapVRegister(op.rs2), MemOperand(x27, x1));
+				Str(regalloc.MapVRegister(op.rs2), mem);
 			else
-				Str(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+				Str(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 8:
-			Add(x1, x27, x1);
+			if (addrspace::fullSpace)
+				Add(x1, x27, Operand(addr, UXTW));
+			else
+				Add(x1, x27, x1);
 			Stp(regalloc.MapVRegister(op.rs2, 0), regalloc.MapVRegister(op.rs2, 1), MemOperand(x1));
 			break;
 		default:
@@ -2685,11 +2756,49 @@ public:
 	}
 
 private:
+	// Rewrite "ldr/str rV, [x27, wA, uxtw]" to "bl <stub>"
+	bool rewriteFullSpace(host_context_t &context, u32 *code_ptr, u32 armv8_op)
+	{
+		int access;
+		bool isFloat = false;
+		switch (armv8_op & 0xFFE00000)
+		{
+		case 0x38E00000: access = DA_Read8; break;		// ldrsb w
+		case 0x78E00000: access = DA_Read16; break;		// ldrsh w
+		case 0xB8600000: access = DA_Read32; break;		// ldr w
+		case 0xBC600000: access = DA_ReadF; isFloat = true; break;	// ldr s
+		case 0x38200000: access = DA_Write8; break;		// strb
+		case 0x78200000: access = DA_Write16; break;	// strh
+		case 0xB8200000: access = DA_Write32; break;	// str w
+		case 0xBC200000: access = DA_WriteF; isFloat = true; break;	// str s
+		default: return false;
+		}
+		const int value = (int)(armv8_op & 31) - (isFloat ? FIRST_FREG : FIRST_GREG);
+		const int addrReg = (armv8_op >> 16) & 31;
+		const int addr = addrReg == 0 ? 0 : addrReg - FIRST_GREG + 1;
+		if (value < 0 || value >= STUB_GREGS || addr < 0 || addr > STUB_GREGS)
+			return false;
+		if (((u32)context.x[addrReg] >> 26) == 0x38)
+		{
+			if (access == DA_Write32)
+				access = DA_Sq;
+			else if (access == DA_WriteF)
+				access = DA_SqF;
+		}
+		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+		assembler.GenCall(directStub[access][addr][value]);
+		assembler.Finalize(true);
+		context.pc = (uintptr_t)CC_RW2RX(code_ptr);
+		return true;
+	}
+
 	// Rewrite the accesses generated by GenReadMemoryDirect() and GenWriteMemoryDirect()
 	bool rewriteDirect(host_context_t &context, u32 *code_ptr, u32 armv8_op)
 	{
 		const int rt = armv8_op & 31;
 		DynaCode *stub = nullptr;
+		if (addrspace::fullSpace && (armv8_op & 0x0020FFE0) == 0x00204B60)
+			return rewriteFullSpace(context, code_ptr, armv8_op);
 		bool pair = false;
 		bool write32 = false;
 		DynaCode *storeQueueStub = nullptr;
@@ -2763,14 +2872,27 @@ private:
 			return false;
 
 		u32 *code_rewrite = code_ptr - (pair ? 2 : 1);
-		// ubfx x1, xA, #0, #29
-		verify((*code_rewrite & 0xFFFFFC1F) == 0xD3407001);
-		const int addrReg = (*code_rewrite >> 5) & 31;
+		int addrReg;
+		if (addrspace::fullSpace)
+		{
+			if (!pair)
+				return false;
+			// add x1, x27, wA, uxtw
+			code_rewrite++;
+			verify((*code_rewrite & 0xFFE0FFFF) == 0x8B204361);
+			addrReg = (*code_rewrite >> 16) & 31;
+		}
+		else
+		{
+			// ubfx x1, xA, #0, #29
+			verify((*code_rewrite & 0xFFFFFC1F) == 0xD3407001);
+			addrReg = (*code_rewrite >> 5) & 31;
+		}
 		if (write32 && ((u32)context.x[addrReg] >> 26) == 0x38)
 			stub = storeQueueStub;
 
 		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_rewrite);
-		assembler.GenDirectCall(addrReg, stub, pair);
+		assembler.GenDirectCall(addrReg, stub, pair && !addrspace::fullSpace);
 		assembler.Finalize(true);
 		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);
 

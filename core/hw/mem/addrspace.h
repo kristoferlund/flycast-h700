@@ -70,6 +70,10 @@ void *readConst(u32 addr, bool& ismem, u32 sz);
 void *writeConst(u32 addr, bool& ismem, u32 sz);
 
 extern u8* ram_base;
+// True if the whole 4 GB guest address space is reserved at ram_base, so that a 32-bit guest address can be used
+// directly as an offset. P1 and P2 are then mirrored too. Anything not mapped faults and takes the slow path.
+// Otherwise only the first 512 MB are available and the region bits must be cleared.
+extern bool fullSpace;
 
 static inline bool virtmemEnabled() {
 	return ram_base != nullptr;
@@ -80,6 +84,10 @@ bool bm_lockedWrite(u8* address); // FIXME rename?
 void protectVram(u32 addr, u32 size);
 void unprotectVram(u32 addr, u32 size);
 u32 getVramOffset(void *addr);
+// For main RAM. offset is relative to ram_base, in the first 512 MB
+void lockRam(u32 offset, u32 size);
+void unlockRam(u32 offset, u32 size);
+u32 getRegionOffset(void *p);
 void getAddress(void** out_ram_base, void** out_ram, void** out_vram, void** out_aica);
 
 } // namespace addrspace

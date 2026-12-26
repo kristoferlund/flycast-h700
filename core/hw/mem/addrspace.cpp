@@ -341,6 +341,49 @@ void term()
 }
 
 u8* ram_base;
+bool fullSpace;
+
+#if HOST_CPU == CPU_ARM64 && defined(__linux__) && !defined(__ANDROID__) && FEAT_SHREC == DYNAREC_JIT
+#define USE_FULL_SPACE
+#endif
+
+// The writable mirror of the AICA RAM is after the guest address space
+static u64 aramOffset() {
+	return fullSpace ? 4_GB : 512_MB;
+}
+
+// Protects or unprotects a range in all the mirrors that are write protected.
+// offset is in the first 512 MB
+static void lockMirrors(u32 offset, u32 size, bool lock, bool p1)
+{
+	auto change = lock ? virtmem::region_lock : virtmem::region_unlock;
+	change(ram_base + offset, size);
+	if (fullSpace)
+	{
+		if (p1)
+			change(ram_base + 0x80000000u + offset, size);
+		change(ram_base + 0xA0000000u + offset, size);
+	}
+}
+
+void lockRam(u32 offset, u32 size) {
+	lockMirrors(offset, size, true, true);
+}
+
+void unlockRam(u32 offset, u32 size) {
+	lockMirrors(offset, size, false, true);
+}
+
+// Returns the address in the first 512 MB for a pointer in one of the mapped regions, or -1
+u32 getRegionOffset(void *p)
+{
+	const uintptr_t offset = (uintptr_t)p - (uintptr_t)ram_base;
+	if (offset < 0x20000000)
+		return (u32)offset;
+	if (fullSpace && offset >= 0x80000000u && offset < 0xC0000000u)
+		return (u32)offset & 0x1FFFFFFF;
+	return -1;
+}
 
 static void *malloc_pages(size_t size)
 {
@@ -395,7 +438,16 @@ bool reserve()
 	if (ram_base != nullptr)
 		return true;
 
-	virtmem::init((void**)&ram_base, (void**)&p_sh4rcb, RAM_SIZE_MAX + VRAM_SIZE_MAX + ARAM_SIZE_MAX + elan::ERAM_SIZE_MAX);
+	constexpr size_t memSize = RAM_SIZE_MAX + VRAM_SIZE_MAX + ARAM_SIZE_MAX + elan::ERAM_SIZE_MAX;
+	fullSpace = false;
+#ifdef USE_FULL_SPACE
+	if (getenv("FLYCAST_SMALL_VMEM") == nullptr && virtmem::init((void**)&ram_base, (void**)&p_sh4rcb, memSize, 4_GB))
+	{
+		fullSpace = true;
+		return true;
+	}
+#endif
+	virtmem::init((void**)&ram_base, (void**)&p_sh4rcb, memSize);
 	return true;
 }
 
@@ -453,13 +505,25 @@ void initMappings()
 			{0x0C000000, 0x10000000,            MAP_RAM_START_OFFSET,  RAM_SIZE,  true},  // Area 3 (main RAM + 3 mirrors)
 			{0x10000000, 0x20000000,                               0,         0, false},  // Area 4-7 (unused)
 			// This is outside of the 512MB addr space. We map 8MB in all cases to help some games read past the end of aica ram
-			{0x20000000, 0x20800000,           MAP_ARAM_START_OFFSET, ARAM_SIZE,  true},  // writable aica ram
+			{aramOffset(), aramOffset() + 0x800000, MAP_ARAM_START_OFFSET, ARAM_SIZE,  true},  // writable aica ram
 		};
 		virtmem::create_mappings(&mem_mappings[0], std::size(mem_mappings));
+		if (fullSpace)
+		{
+			// VRAM isn't mapped in P1: it's never cached by games, and each mirror makes texture locks slower
+			const virtmem::Mapping mirrors[] = {
+				{0x8C000000, 0x90000000,        MAP_RAM_START_OFFSET,  RAM_SIZE,  true},
+				{0xA0800000, 0xA1000000,       MAP_ARAM_START_OFFSET, ARAM_SIZE, false},
+				{0xA4000000, 0xA5000000,       MAP_VRAM_START_OFFSET, VRAM_SIZE,  true},
+				{0xA6000000, 0xA7000000,       MAP_VRAM_START_OFFSET, VRAM_SIZE,  true},
+				{0xAC000000, 0xB0000000,        MAP_RAM_START_OFFSET,  RAM_SIZE,  true},
+			};
+			virtmem::create_mappings(&mirrors[0], std::size(mirrors));
+		}
 
 		// Point buffers to actual data pointers
 		// This *must* be the first r/w mirror (switch)
-		aica::aica_ram.setRegion(&ram_base[0x20000000], ARAM_SIZE); // Points to the writable AICA addrspace
+		aica::aica_ram.setRegion(&ram_base[aramOffset()], ARAM_SIZE); // Points to the writable AICA addrspace
 		vram.setRegion(&ram_base[0x04000000], VRAM_SIZE); // Points to first vram mirror (writable and lockable)
 		mem_b.setRegion(&ram_base[0x0C000000], RAM_SIZE); // Main memory, first mirror
 		elan::RAM = &ram_base[0x0A000000];
@@ -496,12 +560,12 @@ void protectVram(u32 addr, u32 size)
 #ifndef __SWITCH__
 	if (virtmemEnabled())
 	{
-		virtmem::region_lock(ram_base + 0x04000000 + addr, size);	// P0
+		lockMirrors(0x04000000 + addr, size, true, false);	// P0
 		//virtmem::region_lock(ram_base + 0x06000000 + addr, size);	// P0 - mirror
 		if (VRAM_SIZE == 0x800000)
 		{
 			// wraps when only 8MB VRAM
-			virtmem::region_lock(ram_base + 0x04000000 + addr + VRAM_SIZE, size);	// P0 wrap
+			lockMirrors(0x04000000 + addr + VRAM_SIZE, size, true, false);	// P0 wrap
 			//virtmem::region_lock(ram_base + 0x06000000 + addr + VRAM_SIZE, size);	// P0 mirror wrap
 		}
 	}
@@ -518,12 +582,12 @@ void unprotectVram(u32 addr, u32 size)
 #ifndef __SWITCH__
 	if (virtmemEnabled())
 	{
-		virtmem::region_unlock(ram_base + 0x04000000 + addr, size);		// P0
+		lockMirrors(0x04000000 + addr, size, false, false);		// P0
 		//virtmem::region_unlock(ram_base + 0x06000000 + addr, size);	// P0 - mirror
 		if (VRAM_SIZE == 0x800000)
 		{
 			// wraps when only 8MB VRAM
-			virtmem::region_unlock(ram_base + 0x04000000 + addr + VRAM_SIZE, size);		// P0 wrap
+			lockMirrors(0x04000000 + addr + VRAM_SIZE, size, false, false);		// P0 wrap
 			//virtmem::region_unlock(ram_base + 0x06000000 + addr + VRAM_SIZE, size);	// P0 mirror wrap
 		}
 	}
@@ -539,10 +603,11 @@ u32 getVramOffset(void *addr)
 #ifndef __SWITCH__
 	if (virtmemEnabled())
 	{
-		ptrdiff_t offset = (u8*)addr - ram_base;
-		if (offset < 0 || offset >= 0x20000000)
+		// P1 isn't mapped
+		if ((((uintptr_t)addr - (uintptr_t)ram_base) >> 29) == 4)
 			return -1;
-		if ((offset >> 24) != 4)
+		const u32 offset = getRegionOffset(addr);
+		if (offset == (u32)-1 || (offset >> 24) != 4)
 			return -1;
 
 		return offset & VRAM_MASK;
