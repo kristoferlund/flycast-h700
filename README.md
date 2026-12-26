@@ -1,7 +1,7 @@
 > [!NOTE]
 > **This is a fork of [Flycast](https://github.com/flyinghead/flycast), made faster for Allwinner H700 handhelds** (Anbernic RG35XX and
 > RG40XX families: four Cortex-A53 cores at 1.4 GHz and a Mali-G31). The work is in the `h700` branch and is based on upstream commit `b515623`.
-> It is not an official Flycast build: please report problems with it here, not to the Flycast project.
+> It is not an official Flycast build, so please do not report problems with it to the Flycast project.
 
 ## What this fork changes
 
