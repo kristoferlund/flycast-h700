@@ -19,6 +19,7 @@
 #include "ta_ctx.h"
 #include "pvr_mem.h"
 #include <algorithm>
+#include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -62,6 +63,8 @@ static float getProjectedZ(const Vertex *v, const float *mat)
 	// -1 / z
 	return -1 / (mat[2] * v->x + mat[1 * 4 + 2] * v->y + mat[2 * 4 + 2] * v->z + mat[3 * 4 + 2]);
 }
+
+static void groupSortedTriangles(rend_context& ctx, int first);
 
 void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass)
 {
@@ -182,11 +185,228 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 		// Add a dummy one to signal we're using sorted triangles
 		ctx.sortedTriangles.push_back({ (u32)(&pp_base[0] - &ctx.global_param_tr[0]), 0, 0});
 	}
+	groupSortedTriangles(ctx, previousPass.sorted_tr_count);
 	pass.sorted_tr_count = ctx.sortedTriangles.size();
 
 #if PRINT_SORT_STATS
 	printf("Reassembled into %d from %d\n", (int)ctx.sortedTriangles.size(), pp_end - pp_base);
 #endif
+}
+
+//
+// Draw call merging
+//
+// Each draw call is expensive for the CPU, and games often send many small strips that alternate between a few textures.
+// Runs of sorted triangles that use the same render state are brought together, but only if the result is guaranteed
+// to be the same, that is if nothing drawn in between can touch the same pixels.
+//
+namespace
+{
+
+struct Bounds
+{
+	float x0 = INFINITY, y0 = INFINITY;
+	float x1 = -INFINITY, y1 = -INFINITY;
+
+	void add(const Vertex& v)
+	{
+		if (is_vertex_inf(v))
+			// not drawn
+			return;
+		if (!(v.z > 0.f))
+		{
+			// not a regular projection
+			x0 = y0 = -INFINITY;
+			x1 = y1 = INFINITY;
+			return;
+		}
+		x0 = std::min(x0, v.x);
+		y0 = std::min(y0, v.y);
+		x1 = std::max(x1, v.x);
+		y1 = std::max(y1, v.y);
+	}
+
+	void add(const Bounds& o)
+	{
+		x0 = std::min(x0, o.x0);
+		y0 = std::min(y0, o.y0);
+		x1 = std::max(x1, o.x1);
+		y1 = std::max(y1, o.y1);
+	}
+
+	// Add some margin for the limited precision of the GPU
+	void grow()
+	{
+		x0 -= 0.1f;
+		y0 -= 0.1f;
+		x1 += 0.1f;
+		y1 += 0.1f;
+	}
+
+	bool overlaps(const Bounds& o) const
+	{
+		return (x0 <= o.x1) & (o.x0 <= x1) & (y0 <= o.y1) & (o.y0 <= y1);
+	}
+};
+
+class DrawMerger
+{
+public:
+	static constexpr int None = -1;
+
+	void reset(size_t size)
+	{
+		items.clear();
+		items.reserve(size);
+		groups.clear();
+		std::fill(std::begin(lastGroup), std::end(lastGroup), None);
+	}
+
+	// Add an item to draw.
+	template<typename Same>
+	void add(u32 hash, const Bounds& bounds, u32 minVtx, u32 maxVtx, Same same)
+	{
+		const int item = items.size();
+		items.push_back({ bounds, None });
+		hash = (hash * 0x9E3779B1u) >> (32 - HashBits);
+		int target = lastGroup[hash];
+		if (target != None)
+		{
+			Group& group = groups[target];
+			// Some drivers allocate memory for the whole range of vertices
+			const u32 range = std::max(maxVtx, group.maxVtx) - std::min(minVtx, group.minVtx);
+			if (!same(group.head) || range > MaxRange || !canMove(item, target))
+				target = None;
+		}
+		if (target == None)
+		{
+			lastGroup[hash] = groups.size();
+			groups.push_back({ bounds, item, item, minVtx, maxVtx });
+		}
+		else
+		{
+			Group& group = groups[target];
+			items[group.tail].next = item;
+			group.tail = item;
+			group.bounds.add(bounds);
+			group.minVtx = std::min(group.minVtx, minVtx);
+			group.maxVtx = std::max(group.maxVtx, maxVtx);
+		}
+	}
+
+	size_t itemCount() const { return items.size(); }
+	size_t groupCount() const { return groups.size(); }
+
+	// Call f(item, first item of group) for each item in the new order
+	template<typename F>
+	void forEach(F f) const
+	{
+		for (const Group& group : groups)
+			for (int i = group.head; i != None; i = items[i].next)
+				f(i, i == group.head);
+	}
+
+private:
+	bool canMove(int item, int target) const
+	{
+		const Item& moved = items[item];
+		int budget = 2000;
+		for (int g = (int)groups.size() - 1; g > target; g--)
+		{
+			if (--budget < 0)
+				return false;
+			if (!groups[g].bounds.overlaps(moved.bounds))
+				continue;
+			for (int i = groups[g].head; i != None; i = items[i].next)
+				if (--budget < 0 || items[i].bounds.overlaps(moved.bounds))
+					return false;
+		}
+		return true;
+	}
+
+	struct Item
+	{
+		Bounds bounds;
+		int next;
+	};
+	struct Group
+	{
+		Bounds bounds;
+		int head;
+		int tail;
+		u32 minVtx;
+		u32 maxVtx;
+	};
+
+	static constexpr u32 MaxRange = 4096;
+	static constexpr int HashBits = 10;
+	std::vector<Item> items;
+	std::vector<Group> groups;
+	int lastGroup[1 << HashBits];
+};
+
+u32 stateHash(const PolyParam& pp)
+{
+	u32 h = (pp.pcw.full & 0x300CE) ^ (pp.isp.full & 0xF4000000);
+	h = h * 31 + pp.tcw.full;
+	h = h * 31 + pp.tsp.full;
+	h = h * 31 + pp.tileclip;
+	return h;
+}
+
+DrawMerger merger;
+
+}
+
+//
+// Reorder the runs of sorted triangles so that those using the same state are drawn together
+//
+static void groupSortedTriangles(rend_context& ctx, int first)
+{
+	const int count = (int)ctx.sortedTriangles.size() - first;
+	if (count < 3)
+		return;
+	merger.reset(count);
+	for (int i = 0; i < count; i++)
+	{
+		const SortedTriangle& run = ctx.sortedTriangles[first + i];
+		const PolyParam& pp = ctx.global_param_tr[run.polyIndex];
+		if (pp.isNaomi2())
+			return;
+		Bounds bounds;
+		u32 minVtx = ~0u;
+		u32 maxVtx = 0;
+		for (u32 j = run.first; j < run.first + run.count; j++)
+		{
+			const u32 v = ctx.idx[j];
+			minVtx = std::min(minVtx, v);
+			maxVtx = std::max(maxVtx, v);
+			bounds.add(ctx.verts[v]);
+		}
+		bounds.grow();
+		merger.add(stateHash(pp), bounds, minVtx, maxVtx, [&](int other) {
+			const PolyParam& otherPoly = ctx.global_param_tr[ctx.sortedTriangles[first + other].polyIndex];
+			return pp.equivalentIgnoreCullingDirection(otherPoly)
+					&& (pp.isp.CullMode < 2 || pp.isp.CullMode == otherPoly.isp.CullMode);
+		});
+	}
+	if (merger.groupCount() == merger.itemCount())
+		return;
+	static std::vector<SortedTriangle> newRuns;
+	static std::vector<u32> newIdx;
+	newRuns.clear();
+	newIdx.clear();
+	const u32 idxStart = ctx.sortedTriangles[first].first;
+	merger.forEach([&](int item, bool newGroup) {
+		const SortedTriangle& run = ctx.sortedTriangles[first + item];
+		if (newGroup)
+			newRuns.push_back({ run.polyIndex, (u32)(idxStart + newIdx.size()), 0 });
+		newRuns.back().count += run.count;
+		newIdx.insert(newIdx.end(), ctx.idx.begin() + run.first, ctx.idx.begin() + run.first + run.count);
+	});
+	std::copy(newIdx.begin(), newIdx.end(), ctx.idx.begin() + idxStart);
+	ctx.sortedTriangles.resize(first);
+	ctx.sortedTriangles.insert(ctx.sortedTriangles.end(), newRuns.begin(), newRuns.end());
 }
 
 static bool operator<(const PolyParam& left, const PolyParam& right)
