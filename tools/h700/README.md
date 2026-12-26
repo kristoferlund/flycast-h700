@@ -44,4 +44,7 @@ Build the runner on the target or in an aarch64 container: `g++ -O2 -std=c++17 d
 
 Start each emulator in its own container if several run at once with an older core: they share memory if they start together.
 
-`packaging/h700/make-source.sh` makes the source archive for the package. The same commit always gives the same file.
+## Make a release
+
+Push a tag: `git tag -a h700-1.1 -m "..." && git push origin h700-1.1`. GitHub Actions (`.github/workflows/h700.yml`) then builds the core and
+makes a release with the core, its complete source and the hashes. It takes about 5 minutes. `packaging/h700/build.sh` is the same build.

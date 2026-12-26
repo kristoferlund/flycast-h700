@@ -31,6 +31,9 @@ sound were the same as upstream at every checkpoint. Sonic Adventure is the only
 Nothing checks for an H700, so other devices use the same optimizations where the table says so. The speed has only been measured on the
 H700, and the other platforms of Flycast have not been built or tested with these changes.
 
+**Download:** the ready-made libretro core is in the [releases](https://github.com/kristoferlund/flycast-h700/releases). To add it to Romakase, see
+[packaging/h700/ROMAKASE.md](packaging/h700/ROMAKASE.md).
+
 Measurements, settings for frontends and test tools: [tools/h700/README.md](tools/h700/README.md).
 
 ---
