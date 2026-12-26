@@ -1427,6 +1427,9 @@ void check_per_pixel_opt(void)
 #endif
 
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+// The emulator was running when the context was destroyed
+static bool startOnContextReset;
+
 static void context_reset()
 {
 	INFO_LOG(RENDERER, "GL context_reset");
@@ -1446,11 +1449,28 @@ static void context_reset()
 	if (!perPixelChecked)
 		check_per_pixel_opt();
 #endif
+	if (startOnContextReset)
+	{
+		startOnContextReset = false;
+		if (!first_run)
+			emu.start();
+	}
 }
 
 static void context_destroy()
 {
 	gl_ctx_resetting = true;
+	// Nothing can be drawn without a context. Some frontends then unload the core without unloading the game,
+	// so its threads must not run anymore.
+	if (emu.running())
+	{
+		startOnContextReset = true;
+		try {
+			emu.stop();
+		} catch (const FlycastException& e) {
+			ERROR_LOG(COMMON, "%s", e.what());
+		}
+	}
 	rend_term_renderer();
 	glsm_ctl(GLSM_CTL_STATE_CONTEXT_DESTROY, NULL);
 	GraphicsContext::Term();
@@ -2446,6 +2466,9 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
 void retro_unload_game()
 {
 	INFO_LOG(COMMON, "Flycast unloading game");
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+	startOnContextReset = false;
+#endif
 	emu.unloadGame();
 	dreampotato::term();
 	game_data.clear();

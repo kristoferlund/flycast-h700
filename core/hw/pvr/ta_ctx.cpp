@@ -61,7 +61,10 @@ bool QueueRender(TA_context* ctx)
 			// The previous render hasn't completed yet so we wait.
 			// If autoskipframe is enabled (normal level), we only do so if the CPU is running
 			// fast enough over the last frames
-			frame_finished.Wait();
+		{
+			if (!rend_emu_wait_cancelled())
+				frame_finished.Wait();
+		}
 	}
 
 	if (skipFrame || rqueue)

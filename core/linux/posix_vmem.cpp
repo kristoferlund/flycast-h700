@@ -125,13 +125,15 @@ static int allocate_shared_filemem(unsigned size)
 	fd = ashmem_create_region("RAM", size);
 #else
 	#if !defined(__APPLE__)
-		fd = shm_open("/dcnzorz_mem", O_CREAT | O_EXCL | O_RDWR, S_IREAD | S_IWRITE);
-		shm_unlink("/dcnzorz_mem");
+		// The name must be unique: two emulators that start at the same time would share their RAM
+		const std::string shmName = "/dcnzorz_mem." + std::to_string(getpid());
+		fd = shm_open(shmName.c_str(), O_CREAT | O_EXCL | O_RDWR, S_IREAD | S_IWRITE);
+		shm_unlink(shmName.c_str());
 	#endif
 
 	// if shmem does not work (or using OSX) fallback to a regular file on disk
 	if (fd < 0) {
-		std::string path = get_writable_data_path("dcnzorz_mem");
+		std::string path = get_writable_data_path("dcnzorz_mem." + std::to_string(getpid()));
 		fd = open(path.c_str(), O_CREAT|O_RDWR|O_TRUNC, S_IRWXU|S_IRWXG|S_IRWXO);
 		unlink(path.c_str());
 	}

@@ -12,6 +12,8 @@ void rend_vblank();
 void rend_start_render();
 int rend_end_render(int tag, int cycles, int jitter, void *arg);
 void rend_cancel_emu_wait();
+void rend_resume_emu_wait();
+bool rend_emu_wait_cancelled();
 // Wait until the parser thread is idle. The emulation thread must be stopped.
 void rend_wait_parser();
 bool rend_single_frame(const bool& enabled);

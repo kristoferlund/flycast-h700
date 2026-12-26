@@ -13,6 +13,7 @@
 #include "network/ggpo.h"
 
 #include <condition_variable>
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -27,6 +28,9 @@ u32 FrameCount=1;
 Renderer* renderer;
 
 static cResetEvent renderEnd;
+// The emulation thread must stop, or has no renderer: it must not wait for the render thread.
+// Stays set until the next start because the CPU may run past several vblanks before it stops.
+static std::atomic<bool> emuWaitCancelled;
 u32 fb_w_cur = 1;
 static cResetEvent vramRollback;
 
@@ -61,15 +65,17 @@ public:
 				&& !ctx->rend.isRTT
 				&& !config::EmulateFramebuffer
 				&& !config::GGPOEnable
-				&& !settings.platform.isNaomi2()
-				&& renderer != nullptr
-				&& renderer->CanParse();
+				&& !settings.platform.isNaomi2();
 	}
 
-	void submit(TA_context *ctx)
+	// Returns false if there is no renderer that can parse on this thread.
+	// The renderer may be destroyed while the emulation thread runs, so only trust the state read with the lock.
+	bool submit(TA_context *ctx)
 	{
 		std::unique_lock<std::mutex> lock(mutex);
 		idleCond.wait(lock, [this]() { return current == nullptr; });
+		if (!accepting)
+			return false;
 		if (!thread.joinable())
 		{
 			stopping = false;
@@ -79,6 +85,14 @@ public:
 		ctx->parserGeneration = generation;
 		current = ctx;
 		workCond.notify_one();
+		return true;
+	}
+
+	// Must be called with true once the renderer is ready, and with false before it is destroyed
+	void accept(bool enable)
+	{
+		std::lock_guard<std::mutex> _(mutex);
+		accepting = enable;
 	}
 
 	// Wait until the given context is parsed. Returns false if it must not be rendered.
@@ -160,6 +174,7 @@ private:
 	std::condition_variable idleCond;
 	TA_context *current = nullptr;
 	bool stopping = false;
+	bool accepting = false;
 	int generation = 0;
 };
 
@@ -170,6 +185,8 @@ class PvrMessageQueue
 	using lock_guard = std::lock_guard<std::mutex>;
 
 public:
+	// With Vblank Pacing: vblanks the emulation can be ahead of the frontend
+	static constexpr int MAX_VBLANKS = 2;
 	enum MessageType { NoMessage = -1, Render, RenderFramebuffer, Present, Stop, VBlank };
 	struct Message
 	{
@@ -196,11 +213,14 @@ public:
 				dupe = false;
 				{
 					const lock_guard lock(mutex);
+					// Let the emulation run ahead a little with Vblank Pacing. Otherwise it stops at each vblank
+					// that comes while a frame is being drawn, instead of preparing the next one.
+					int same = 0;
 					for (const auto& m : queue)
-						if (m.type == type && !(type == Render && renderCancelled)) {
-							dupe = true;
-							break;
-						}
+						if (m.type == type)
+							same++;
+					if (same >= (type == VBlank ? MAX_VBLANKS : 1) && !(type == Render && emuWaitCancelled))
+						dupe = true;
 					if (!dupe || type == Present) {
 						// Bound the queue to keep the emu-thread producer and
 						// the renderer-thread consumer from drifting apart.
@@ -213,7 +233,8 @@ public:
 						// drift in long sessions: the SH4 keeps running ahead
 						// while pending Presents pile up. Drop the oldest
 						// pending Present to keep latency bounded.
-						constexpr size_t MAX_QUEUE_DEPTH = 4;
+						// The queued vblanks are bounded too, and don't count.
+						const size_t MAX_QUEUE_DEPTH = config::VblankPacing ? 4 * MAX_VBLANKS + 2 : 4;
 						if (queue.size() >= MAX_QUEUE_DEPTH)
 						{
 							for (auto it = queue.begin(); it != queue.end(); ++it)
@@ -226,14 +247,12 @@ public:
 							}
 						}
 						queue.push_back(msg);
-						if (type == Render)
-							renderCancelled = false;
 						dupe = false;
 					}
 				}
 				if (dupe)
 				{
-					if (type == Stop)
+					if (type == Stop || emuWaitCancelled)
 						return;
 					dequeueEvent.Wait();
 				}
@@ -294,8 +313,6 @@ public:
 			else
 				++it;
 		}
-		// The emulation thread may be waiting for a parsed frame to be rendered
-		renderCancelled = true;
 		dequeueEvent.Set();
 	}
 private:
@@ -470,7 +487,6 @@ private:
 	cResetEvent enqueueEvent;
 	cResetEvent dequeueEvent;
 	std::deque<Message> queue;
-	bool renderCancelled = false;
 };
 
 static PvrMessageQueue pvrQueue;
@@ -661,6 +677,7 @@ static void rend_create_renderer()
 
 bool rend_init_renderer()
 {
+	rend_resume_emu_wait();
 	rendererEnabled = true;
 	if (renderer == nullptr)
 		rend_create_renderer();
@@ -670,6 +687,7 @@ bool rend_init_renderer()
 		renderer = rend_norend();
 		renderer->Init();
 	}
+	parserThread.accept(renderer->CanParse());
 	return success;
 }
 
@@ -684,6 +702,7 @@ void rend_term_renderer()
 	// also leave the producer side wedged, which manifests as audio/video
 	// drift after a renderer switch.
 	rend_cancel_emu_wait();
+	parserThread.accept(false);
 	// The parsed contexts use the textures of this renderer
 	pvrQueue.dropParsedContexts();
 	parserThread.stop();
@@ -791,10 +810,9 @@ void rend_start_render()
 	{
 		palette_update();
 		pend_rend = true;
-		if (ParserThread::canParse(ctx))
+		if (ParserThread::canParse(ctx) && parserThread.submit(ctx))
 		{
 			// ctx belongs to the parser and render threads from now on
-			parserThread.submit(ctx);
 			pvrQueue.enqueue(PvrMessageQueue::Render, FramebufferInfo(), ctx);
 		}
 		else
@@ -818,7 +836,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_isp);
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
-	if (pend_rend && config::ThreadedRendering)
+	if (pend_rend && config::ThreadedRendering && !emuWaitCancelled)
 		renderEnd.Wait();
 
 	return 0;
@@ -845,7 +863,7 @@ void rend_vblank()
 	emu.vblank();
 	swapIntervalDetector.vblank();
 	if (config::VblankPacing && config::ThreadedRendering)
-		// Only one can be queued, so the emu thread waits here for the frontend
+		// Only a few can be queued, so the emu thread waits here for the frontend
 		pvrQueue.enqueue(PvrMessageQueue::VBlank);
 }
 
@@ -860,6 +878,7 @@ void rend_cancel_emu_wait()
 {
 	if (config::ThreadedRendering)
 	{
+		emuWaitCancelled = true;
 		FinishRender(NULL);
 		renderEnd.Set();
 		rend_allow_rollback();
@@ -868,6 +887,14 @@ void rend_cancel_emu_wait()
 		// from a thread different from the UI one
 		pvrQueue.enqueue(PvrMessageQueue::Stop);
 	}
+}
+
+void rend_resume_emu_wait() {
+	emuWaitCancelled = false;
+}
+
+bool rend_emu_wait_cancelled() {
+	return emuWaitCancelled;
 }
 
 void rend_set_fb_write_addr(u32 fb_w_sof1)

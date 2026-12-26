@@ -25,6 +25,7 @@
 #include "hw/sh4/sh4_interrupts.h"
 #include "hw/sh4/modules/mmu.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -319,18 +320,25 @@ bool skipLoop(IdleBlock& first)
 
 	Sh4Context copy = ctx;
 	const IdleBlock *blocks[MaxLoopBlocks];
+	u32 pcs[MaxLoopBlocks];
+	const u32 startPc = first.pc;
 	int count = 0;
 	int loopCycles = 0;
-	u32 pc = first.pc;
+	u32 pc = startPc;
 	do {
 		const IdleBlock *block = count == 0 ? &first : count < MaxLoopBlocks ? getBlock(pc) : nullptr;
 		if (block == nullptr)
 			return false;
+		pcs[count] = pc;
 		blocks[count++] = block;
 		loopCycles += block->cycles;
 		if (loopCycles > budget || !runBlock(*block, copy, pc))
 			return false;
-	} while (pc != first.pc);
+	} while (pc != startPc);
+	// Two blocks of the loop may use the same cache entry, and then only the last one is still there
+	for (int i = 0; i < count; i++)
+		if (blocks[i]->pc != pcs[i])
+			return false;
 
 	// Not a guest register: only valid inside a block, and the generated code may not even store it
 	copy.jdyn = ctx.jdyn;
@@ -339,16 +347,16 @@ bool skipLoop(IdleBlock& first)
 
 	// Whole turns, then the blocks that start before the slice ends
 	int left = budget % loopCycles;
-	for (int i = 0; left >= 0; i++)
+	// The path is the one just taken, unless the frontend changes the RAM meanwhile (cheats). Then stop early.
+	for (int i = 0; left >= 0 && i < count && pcs[i] == pc; i++)
 	{
-		// can't fail: the same blocks have just been run with the same input
-		verify(i < count && blocks[i]->pc == pc);
 		left -= blocks[i]->cycles;
 		runBlock(*blocks[i], ctx, pc);
 	}
+	const int slicesLeft = std::max(left, 0) / SH4_TIMESLICE;
 	ctx.pc = pc;
-	ctx.cycle_counter = left;
-	ctx.sh4_sched_next -= slices * SH4_TIMESLICE;
+	ctx.cycle_counter = left - slicesLeft * SH4_TIMESLICE;
+	ctx.sh4_sched_next -= (slices - slicesLeft) * SH4_TIMESLICE;
 	return true;
 }
 
