@@ -15,7 +15,13 @@
 
 #if FEAT_SHREC != DYNAREC_NONE
 
+#if HOST_CPU == CPU_ARM64 && !defined(__APPLE__)
+// All the blocks are discarded when the buffer is full, and compiling them again takes about half a second on a
+// Cortex-A53. Must stay well below the range of a direct branch (128 MB).
+constexpr u32 CODE_SIZE = 32_MB;
+#else
 constexpr u32 CODE_SIZE = 10_MB;
+#endif
 constexpr u32 TEMP_CODE_SIZE = 1_MB;
 constexpr u32 FULL_SIZE = CODE_SIZE + TEMP_CODE_SIZE;
 DECLARE_CODE_CACHE(SH4_TCB, FULL_SIZE)
