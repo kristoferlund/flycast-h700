@@ -41,6 +41,7 @@ Option<bool> ForceFreePlay(CORE_OPTION_NAME "_force_freeplay", true);
 
 Option<bool> DSPEnabled(CORE_OPTION_NAME "_enable_dsp", false);
 Option<bool> ThreadedDSP(CORE_OPTION_NAME "_threaded_dsp", true);
+Option<bool> ThreadedParsing(CORE_OPTION_NAME "_threaded_parsing", true);
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("", 5644);	// 128 ms
 #else

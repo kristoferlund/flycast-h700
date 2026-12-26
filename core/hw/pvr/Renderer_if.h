@@ -12,6 +12,8 @@ void rend_vblank();
 void rend_start_render();
 int rend_end_render(int tag, int cycles, int jitter, void *arg);
 void rend_cancel_emu_wait();
+// Wait until the parser thread is idle. The emulation thread must be stopped.
+void rend_wait_parser();
 bool rend_single_frame(const bool& enabled);
 void rend_swap_frame(u32 fb_r_sof1);
 void rend_set_fb_write_addr(u32 fb_w_sof1);
@@ -65,6 +67,12 @@ struct Renderer
 	virtual void Term() = 0;
 
 	virtual void Process(TA_context *ctx) = 0;
+	// Process() can be split in two parts: Parse(), called by the parser thread while the previous frame may still be
+	// rendering, then FinishParse(), called by the render thread before Render().
+	virtual bool CanParse() const { return false; }
+	virtual void Parse(TA_context *ctx) {}
+	virtual void FinishParse(TA_context *ctx) {}
+	void ResetTextureCache() { resetTextureCache = true; }
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
 	virtual bool RenderLastFrame() { return false; }

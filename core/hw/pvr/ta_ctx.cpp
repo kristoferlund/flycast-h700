@@ -100,6 +100,18 @@ void FinishRender(TA_context* ctx)
 	frame_finished.Set();
 }
 
+void ReleaseRenderQueue(TA_context *ctx)
+{
+	verify(rqueue == ctx);
+	FrameCount++;
+	rqueue = nullptr;
+	frame_finished.Set();
+}
+
+void RecycleReleasedContext(TA_context *ctx) {
+	tactx_Recycle(ctx);
+}
+
 static std::mutex mtx_pool;
 using Lock = std::lock_guard<std::mutex>;
 

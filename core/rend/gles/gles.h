@@ -537,12 +537,16 @@ class GlTextureCache final : public BaseTextureCache<TextureCacheData>
 public:
 	void Cleanup()
 	{
+		DeletePending();
+		CollectCleanup();
+	}
+	void DeletePending()
+	{
 		if (!texturesToDelete.empty())
 		{
 			glcache.DeleteTextures((GLsizei)texturesToDelete.size(), &texturesToDelete[0]);
 			texturesToDelete.clear();
 		}
-		CollectCleanup();
 	}
 	void DeleteLater(GLuint texId) { texturesToDelete.push_back(texId); }
 
@@ -550,6 +554,8 @@ private:
 	std::vector<GLuint> texturesToDelete;
 };
 extern GlTextureCache TexCache;
+// Not null on the parser thread: receives the work that must be done by the render thread
+extern thread_local std::vector<std::function<void()>> *deferredGpuTasks;
 
 extern const u32 Zfunction[8];
 extern const u32 SrcBlendGL[], DstBlendGL[];
@@ -560,6 +566,9 @@ struct OpenGLRenderer : Renderer
 	void Term() override;
 
 	void Process(TA_context* ctx) override;
+	bool CanParse() const override;
+	void Parse(TA_context *ctx) override;
+	void FinishParse(TA_context *ctx) override;
 
 	bool Render() override;
 

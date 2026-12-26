@@ -61,6 +61,7 @@ static bool env(unsigned cmd, void* d) {
         auto v = (retro_variable*)d; auto i = opts.find(v->key); asked[v->key] = true;
         v->value = i == opts.end() ? nullptr : i->second.c_str();
         return v->value != nullptr; }
+    case RETRO_ENVIRONMENT_GET_FASTFORWARDING: *(bool*)d = false; return true;
     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool*)d = false; return true;
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(unsigned*)d = RETRO_HW_CONTEXT_OPENGLES3; return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER: {
@@ -136,13 +137,13 @@ static void threads(const char* title) {
 }
 int main(int c, char** v) {
     if (c < 3) return 2;
-    int frames = 1200, warm = 0, every = 0; std::string load, csv; std::vector<std::string> mine;
+    int gpuwait = 0, frames = 1200, warm = 0, every = 0; std::string load, csv; std::vector<std::string> mine;
     std::map<int, uint32_t> in; std::map<int, std::string> shots, saves;
     for (int i = 3; i + 1 < c; i += 2) {
         std::string a = v[i], b = v[i + 1];
         auto split = [&](char ch) { auto p = b.find(ch); return std::make_pair(b.substr(0, p), b.substr(p + 1)); };
         if (a == "-n") frames = atoi(b.c_str()); else if (a == "-w") warm = atoi(b.c_str());
-        else if (a == "-H") every = atoi(b.c_str()); else if (a == "-L") load = b; else if (a == "-c") csv = b;
+        else if (a == "-F") gpuwait = atoi(b.c_str()); else if (a == "-H") every = atoi(b.c_str()); else if (a == "-L") load = b; else if (a == "-c") csv = b;
         else if (a == "-d") dir = b; else if (a == "-v") verbose = atoi(b.c_str());
         else if (a == "-o") { auto p = split('='); opts[p.first] = p.second; mine.push_back(p.first); }
         else if (a == "-i") { auto p = split(':'); in[atoi(p.first.c_str())] = strtoul(p.second.c_str(), 0, 0); }
@@ -174,21 +175,24 @@ int main(int c, char** v) {
         if (!retro_unserialize(s.data(), s.size())) { fprintf(stderr, "state load failed\n"); return 1; }
     }
     for (auto& m : mine) if (!asked.count(m)) { fprintf(stderr, "option %s is unknown to the core\n", m.c_str()); return 2; }
-    std::vector<float> ms; double t0 = 0, c0 = 0; uint64_t r0 = 0, a0 = 0; FILE* cf = csv.empty() ? nullptr : fopen(csv.c_str(), "w");
+    std::vector<float> ms; double fin = 0, t0 = 0, c0 = 0; uint64_t r0 = 0, a0 = 0; FILE* cf = csv.empty() ? nullptr : fopen(csv.c_str(), "w");
     for (int i = 0; i < frames; i++) {
         if (i == warm) { glFinish(); t0 = now(CLOCK_MONOTONIC); c0 = now(CLOCK_PROCESS_CPUTIME_ID); r0 = frames_real; a0 = audio_frames; threads("threads@warm"); }
         auto k = in.find(i); if (k != in.end()) pad = k->second;
         double a = now(CLOCK_MONOTONIC); retro_run(); glFlush(); double b = now(CLOCK_MONOTONIC);
+        if (gpuwait) { glFinish(); double e = now(CLOCK_MONOTONIC); if (i >= warm) fin += e - b; b = e; }
         if (i >= warm) ms.push_back((b - a) * 1e3);
-        if (cf) fprintf(cf, "%d,%.3f\n", i, (b - a) * 1e3);
+        if (cf) fprintf(cf, "%d,%.3f,%llu\n", i, (b - a) * 1e3, (unsigned long long)audio_frames);
         if (every && i % every == 0) { auto p = grab(); printf("hash %d %016llx audio %016llx\n", i, (unsigned long long)fnv(p.data(), p.size()), (unsigned long long)audio_hash); }
         auto s = shots.find(i); if (s != shots.end()) shot(s->second.c_str());
         auto z = saves.find(i); if (z != saves.end()) { std::vector<char> b(retro_serialize_size()); if (retro_serialize(b.data(), b.size())) std::ofstream(z->second, std::ios::binary).write(b.data(), b.size()); else fprintf(stderr, "save failed\n"); }
     }
+    if (cf) fclose(cf);
     glFinish();
     double wall = now(CLOCK_MONOTONIC) - t0, cpu = now(CLOCK_PROCESS_CPUTIME_ID) - c0; threads("threads@end");
     std::sort(ms.begin(), ms.end()); auto q = [&](double x) { return ms[std::min(ms.size() - 1, size_t(x * ms.size()))]; };
     double emu = (audio_frames - a0) / 44100.0;
+    if (gpuwait) printf("GPU wait after each frame: %.2f ms\n", fin * 1e3 / ms.size());
     rusage ru; getrusage(RUSAGE_SELF, &ru);
     printf("RESULT runs=%zu frames=%llu wall=%.3fs cpu=%.3fs emulated=%.3fs speed=%.1f%% fps=%.2f p50=%.2fms p95=%.2fms p99=%.2fms rss=%ldMB\n",
         ms.size(), (unsigned long long)(frames_real - r0), wall, cpu, emu, 100 * emu / wall, (frames_real - r0) / wall, q(.5), q(.95), q(.99), ru.ru_maxrss / 1024);

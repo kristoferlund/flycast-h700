@@ -12,8 +12,10 @@
 #include "profiler/fc_profiler.h"
 #include "network/ggpo.h"
 
-#include <mutex>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 
 #ifdef LIBRETRO
 void retro_rend_present();
@@ -41,6 +43,128 @@ static bool presented;
 static bool vblankSeen;
 static u32 fbAddrHistory[2] { 1, 1 };
 
+//
+// Parses the display lists on its own thread, so that the next frame can be parsed while the render thread is still busy
+// drawing the previous one. Only one list is parsed at a time.
+//
+class ParserThread
+{
+public:
+	~ParserThread() {
+		stop();
+	}
+
+	static bool canParse(const TA_context *ctx)
+	{
+		return config::ThreadedRendering
+				&& config::ThreadedParsing
+				&& !ctx->rend.isRTT
+				&& !config::EmulateFramebuffer
+				&& !config::GGPOEnable
+				&& !settings.platform.isNaomi2()
+				&& renderer != nullptr
+				&& renderer->CanParse();
+	}
+
+	void submit(TA_context *ctx)
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		idleCond.wait(lock, [this]() { return current == nullptr; });
+		if (!thread.joinable())
+		{
+			stopping = false;
+			thread = std::thread(&ParserThread::run, this);
+		}
+		ctx->parsed = false;
+		ctx->parserGeneration = generation;
+		current = ctx;
+		workCond.notify_one();
+	}
+
+	// Wait until the given context is parsed. Returns false if it must not be rendered.
+	bool waitParsed(TA_context *ctx)
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		idleCond.wait(lock, [ctx]() { return ctx->parsed; });
+		return ctx->parserGeneration == generation;
+	}
+
+	// The contexts already parsed must not be rendered
+	void invalidate()
+	{
+		std::lock_guard<std::mutex> _(mutex);
+		generation++;
+	}
+
+	void waitIdle()
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		idleCond.wait(lock, [this]() { return current == nullptr; });
+	}
+
+	void stop()
+	{
+		if (!thread.joinable())
+			return;
+		{
+			std::lock_guard<std::mutex> _(mutex);
+			stopping = true;
+			workCond.notify_one();
+		}
+		// the current list is parsed first
+		thread.join();
+	}
+
+private:
+	void run()
+	{
+		ThreadName _("Flycast-ta");
+		std::unique_lock<std::mutex> lock(mutex);
+		while (true)
+		{
+			workCond.wait(lock, [this]() { return current != nullptr || stopping; });
+			if (current == nullptr)
+				return;
+			TA_context *ctx = current;
+			lock.unlock();
+			parse(ctx);
+			lock.lock();
+			ctx->parsed = true;
+			current = nullptr;
+			idleCond.notify_all();
+		}
+	}
+
+	static void parse(TA_context *ctx)
+	{
+		FC_PROFILE_SCOPE;
+		try {
+			setTileClipping(ctx->rend);
+			int width, height;
+			getScaledFramebufferSize(ctx->rend, width, height);
+			ctx->rend.framebufferWidth = width;
+			ctx->rend.framebufferHeight = height;
+			renderer->Parse(ctx);
+		} catch (...) {
+			ctx->parseError = std::current_exception();
+		}
+		// The display list, registers and VRAM aren't needed anymore: the emulation can go on
+		ReleaseRenderQueue(ctx);
+		renderEnd.Set();
+		rend_allow_rollback();
+	}
+
+	std::thread thread;
+	std::mutex mutex;
+	std::condition_variable workCond;
+	std::condition_variable idleCond;
+	TA_context *current = nullptr;
+	bool stopping = false;
+	int generation = 0;
+};
+
+static ParserThread parserThread;
+
 class PvrMessageQueue
 {
 	using lock_guard = std::lock_guard<std::mutex>;
@@ -55,11 +179,13 @@ public:
 
 		MessageType type = NoMessage;
 		FramebufferInfo config;
+		TA_context *parsedContext = nullptr;	// for Render: context handled by the parser thread
 	};
 
-	void enqueue(MessageType type, FramebufferInfo config = FramebufferInfo())
+	void enqueue(MessageType type, FramebufferInfo config = FramebufferInfo(), TA_context *parsedContext = nullptr)
 	{
 		Message msg { type, config };
+		msg.parsedContext = parsedContext;
 		if (config::ThreadedRendering)
 		{
 			// FIXME need some synchronization to avoid blinking in densha de go
@@ -71,7 +197,7 @@ public:
 				{
 					const lock_guard lock(mutex);
 					for (const auto& m : queue)
-						if (m.type == type) {
+						if (m.type == type && !(type == Render && renderCancelled)) {
 							dupe = true;
 							break;
 						}
@@ -100,6 +226,8 @@ public:
 							}
 						}
 						queue.push_back(msg);
+						if (type == Render)
+							renderCancelled = false;
 						dupe = false;
 					}
 				}
@@ -129,8 +257,31 @@ public:
 	}
 
 	void reset() {
+		dropParsedContexts();
 		const lock_guard lock(mutex);
 		queue.clear();
+	}
+
+	// Forget about the frames that are parsed but not rendered yet
+	void dropParsedContexts()
+	{
+		parserThread.waitIdle();
+		parserThread.invalidate();
+		const lock_guard lock(mutex);
+		for (auto it = queue.begin(); it != queue.end(); )
+		{
+			if (it->parsedContext != nullptr)
+			{
+				// Some texture updates are lost
+				if (renderer != nullptr)
+					renderer->ResetTextureCache();
+				RecycleReleasedContext(it->parsedContext);
+				it = queue.erase(it);
+			}
+			else
+				++it;
+		}
+		dequeueEvent.Set();
 	}
 
 	void cancelEnqueue()
@@ -143,6 +294,8 @@ public:
 			else
 				++it;
 		}
+		// The emulation thread may be waiting for a parsed frame to be rendered
+		renderCancelled = true;
 		dequeueEvent.Set();
 	}
 private:
@@ -178,7 +331,10 @@ private:
 		switch (msg.type)
 		{
 		case Render:
-			render();
+			if (msg.parsedContext != nullptr)
+				renderParsed(msg.parsedContext);
+			else
+				render();
 			return true;
 		case RenderFramebuffer:
 			renderFramebuffer(msg.config);
@@ -253,6 +409,36 @@ private:
 		FinishRender(taContext);
 	}
 
+	// Render a context handled by the parser thread
+	void renderParsed(TA_context *taContext)
+	{
+		FC_PROFILE_SCOPE;
+
+		if (!parserThread.waitParsed(taContext))
+		{
+			renderer->ResetTextureCache();
+			RecycleReleasedContext(taContext);
+			return;
+		}
+		try {
+			if (taContext->parseError)
+				std::rethrow_exception(taContext->parseError);
+#ifdef LIBRETRO
+			retro_resize_renderer(taContext->rend.framebufferWidth, taContext->rend.framebufferHeight,
+					getOutputFramebufferAspectRatio());
+#endif
+			renderer->FinishParse(taContext);
+			renderer->Render();
+		} catch (...) {
+			renderer->ResetTextureCache();
+			RecycleReleasedContext(taContext);
+			throw;
+		}
+		if (config::DelayFrameSwapping && fb_w_cur == FB_R_SOF1)
+			present();
+		RecycleReleasedContext(taContext);
+	}
+
 	void renderFramebuffer(const FramebufferInfo& config)
 	{
 		FC_PROFILE_SCOPE;
@@ -284,6 +470,7 @@ private:
 	cResetEvent enqueueEvent;
 	cResetEvent dequeueEvent;
 	std::deque<Message> queue;
+	bool renderCancelled = false;
 };
 
 static PvrMessageQueue pvrQueue;
@@ -497,6 +684,9 @@ void rend_term_renderer()
 	// also leave the producer side wedged, which manifests as audio/video
 	// drift after a renderer switch.
 	rend_cancel_emu_wait();
+	// The parsed contexts use the textures of this renderer
+	pvrQueue.dropParsedContexts();
+	parserThread.stop();
 
 	if (renderer != nullptr)
 	{
@@ -506,8 +696,13 @@ void rend_term_renderer()
 	}
 }
 
+void rend_wait_parser() {
+	parserThread.waitIdle();
+}
+
 void rend_reset()
 {
+	parserThread.waitIdle();
 	FinishRender(DequeueRender());
 	render_called = false;
 	pend_rend = false;
@@ -591,12 +786,20 @@ void rend_start_render()
 			ctx->rend.swapInterval = 1;
 	}
 
+	const bool presentNow = !config::DelayFrameSwapping && !ctx->rend.isRTT && !config::EmulateFramebuffer;
 	if (QueueRender(ctx))
 	{
 		palette_update();
 		pend_rend = true;
-		pvrQueue.enqueue(PvrMessageQueue::Render);
-		if (!config::DelayFrameSwapping && !ctx->rend.isRTT && !config::EmulateFramebuffer)
+		if (ParserThread::canParse(ctx))
+		{
+			// ctx belongs to the parser and render threads from now on
+			parserThread.submit(ctx);
+			pvrQueue.enqueue(PvrMessageQueue::Render, FramebufferInfo(), ctx);
+		}
+		else
+			pvrQueue.enqueue(PvrMessageQueue::Render);
+		if (presentNow)
 			pvrQueue.enqueue(PvrMessageQueue::Present);
 	}
 }

@@ -997,7 +997,7 @@ bool OpenGLRenderer::Init()
 	return true;
 }
 
-static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image_format)
+static void updateFogTexture(const u8 *temp_tex_buffer, GLenum texture_slot, GLint fog_image_format)
 {
 	glActiveTexture(texture_slot);
 	if (fogTextureId == 0)
@@ -1013,9 +1013,6 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 		glcache.BindTexture(GL_TEXTURE_2D, fogTextureId);
 	}
 
-	u8 temp_tex_buffer[256];
-	MakeFogTexture(temp_tex_buffer);
-
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	GLint internalformat;
 	if (gl.is_gles && fog_image_format == GL_RED)
@@ -1028,7 +1025,7 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 	glActiveTexture(GL_TEXTURE0);
 }
 
-static void updatePaletteTexture(GLenum texture_slot)
+static void updatePaletteTexture(const u32 *palette, GLenum texture_slot)
 {
 	glActiveTexture(texture_slot);
 	if (paletteTextureId == 0)
@@ -1045,7 +1042,7 @@ static void updatePaletteTexture(GLenum texture_slot)
 	}
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette32_ram);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, palette);
 	glCheck();
 
 	glActiveTexture(GL_TEXTURE0);
@@ -1057,6 +1054,51 @@ void OpenGLRenderer::drawOSD()
 #ifndef LIBRETRO
 	gui_display_osd();
 #endif
+}
+
+bool OpenGLRenderer::CanParse() const
+{
+	return !resetTextureCache && gl.gl_major >= 3 && config::RendererType == RenderType::OpenGL
+			&& !custom_texture.enabled() && !config::DumpTextures;
+}
+
+void OpenGLRenderer::Parse(TA_context *ctx)
+{
+	deferredGpuTasks = &ctx->gpuTasks;
+	try {
+		TexCache.CollectCleanup();
+		if (updateFogTable && config::Fog)
+		{
+			updateFogTable = false;
+			std::array<u8, 256> fogTexture;
+			MakeFogTexture(fogTexture.data());
+			ctx->gpuTasks.push_back([this, fogTexture]() {
+				updateFogTexture(fogTexture.data(), getFogTextureSlot(), gl.single_channel_format);
+			});
+		}
+		if (updatePalette)
+		{
+			updatePalette = false;
+			ctx->gpuTasks.push_back([this, palette = std::vector<u32>(palette32_ram, palette32_ram + 1024)]() {
+				updatePaletteTexture(palette.data(), getPaletteTextureSlot());
+			});
+		}
+		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+	} catch (...) {
+		deferredGpuTasks = nullptr;
+		throw;
+	}
+	deferredGpuTasks = nullptr;
+}
+
+void OpenGLRenderer::FinishParse(TA_context *ctx)
+{
+	gl.rendContext = &ctx->rend;
+	TexCache.DeletePending();
+	for (const auto& task : ctx->gpuTasks)
+		task();
+	if (ctx->rend.swapInterval > 0)
+		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
 }
 
 void OpenGLRenderer::Process(TA_context* ctx)
@@ -1072,10 +1114,12 @@ void OpenGLRenderer::Process(TA_context* ctx)
 
 	if (updateFogTable && config::Fog) {
 		updateFogTable = false;
-		updateFogTexture((u8 *)FOG_TABLE, getFogTextureSlot(), gl.single_channel_format);
+		u8 fogTexture[256];
+		MakeFogTexture(fogTexture);
+		updateFogTexture(fogTexture, getFogTextureSlot(), gl.single_channel_format);
 	}
 	if (updatePalette) {
-		updatePaletteTexture(getPaletteTextureSlot());
+		updatePaletteTexture(palette32_ram, getPaletteTextureSlot());
 		updatePalette = false;
 	}
 	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)

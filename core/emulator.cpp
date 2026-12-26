@@ -833,7 +833,9 @@ void Emulator::stop()
 		rend_cancel_emu_wait();
 		try {
 			checkStatus(true);
+			rend_wait_parser();
 		} catch (const FlycastException& e) {
+			rend_wait_parser();
 			WARN_LOG(COMMON, "%s", e.what());
 			throw e;
 		}

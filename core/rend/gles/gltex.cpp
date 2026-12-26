@@ -5,6 +5,7 @@
 #include <memory>
 
 GlTextureCache TexCache;
+thread_local std::vector<std::function<void()>> *deferredGpuTasks;
 void (TextureCacheData::*TextureCacheData::uploadToGpu)(int, int, const u8 *, bool, bool) = &TextureCacheData::UploadToGPUGl2;
 
 static void getOpenGLTexParams(TextureType texType, u32& bytesPerPixel, GLuint& gltype, GLuint& comps, GLuint& internalFormat)
@@ -130,6 +131,24 @@ void TextureCacheData::UploadToGPUGl4(int width, int height, const u8 *temp_tex_
 
 void TextureCacheData::UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded)
 {
+	if (deferredGpuTasks != nullptr)
+	{
+		u32 texels = 0;
+		if (mipmapsIncluded)
+			for (int dim = width; dim != 0; dim >>= 1)
+				texels += dim * dim;
+		else
+			texels = width * height;
+		GLuint gltype, comps, internalFormat;
+		u32 bytesPerPixel;
+		getOpenGLTexParams(tex_type, bytesPerPixel, gltype, comps, internalFormat);
+		deferredGpuTasks->push_back([this, width, height, mipmapped, mipmapsIncluded,
+				data = std::vector<u8>(temp_tex_buffer, temp_tex_buffer + texels * bytesPerPixel)]() {
+			((*this).*uploadToGpu)(width, height, data.data(), mipmapped, mipmapsIncluded);
+			glCheck();
+		});
+		return;
+	}
 	((*this).*uploadToGpu)(width, height, temp_tex_buffer, mipmapped, mipmapsIncluded);
 	glCheck();
 }
@@ -149,8 +168,12 @@ bool TextureCacheData::Delete()
 	if (!BaseTextureCacheData::Delete())
 		return false;
 
-	if (texID != 0) {
-		glcache.DeleteTextures(1, &texID);
+	if (texID != 0)
+	{
+		if (deferredGpuTasks != nullptr)
+			deferredGpuTasks->push_back([id = texID]() { glcache.DeleteTextures(1, &id); });
+		else
+			glcache.DeleteTextures(1, &texID);
 		texID = 0;
 	}
 

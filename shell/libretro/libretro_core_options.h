@@ -190,6 +190,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "enabled",
    },
    {
+      CORE_OPTION_NAME "_threaded_parsing",
+      "Threaded Display List Parsing",
+      NULL,
+      "Prepare the next frame on a separate thread while the current one is drawn. Requires threaded rendering.",
+      NULL,
+      "system",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "enabled",
+   },
+   {
       CORE_OPTION_NAME "_allow_service_buttons",
       "Allow Arcade Service Buttons",
       NULL,

@@ -47,6 +47,7 @@ Option<int, false> UITheme("UITheme", 0);
 
 Option<bool> DSPEnabled("aica.DSPEnabled", false);
 Option<bool> ThreadedDSP("aica.ThreadedDSP", true);
+Option<bool> ThreadedParsing("rend.ThreadedParsing", true);
 #if HOST_CPU == CPU_ARM
 Option<int> AudioBufferSize("aica.BufferSize", 5644);	// 128 ms
 #else

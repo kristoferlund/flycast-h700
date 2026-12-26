@@ -1,4 +1,6 @@
 #pragma once
+#include <exception>
+#include <functional>
 #include "types.h"
 #include "ta_structs.h"
 #include "pvr_regs.h"
@@ -316,6 +318,12 @@ struct TA_context
 	rend_context rend;
 
 	TA_context *nextContext = nullptr;
+
+	// Used when the display list is parsed by its own thread
+	std::vector<std::function<void()>> gpuTasks;	// work for the render thread (texture uploads...)
+	std::exception_ptr parseError;
+	bool parsed = false;
+	int parserGeneration = 0;
 	/*
 		Dreamcast games use up to 20k vtx, 30k idx, 1k (in total) parameters.
 		at 30 fps, thats 600kvtx (900 stripped)
@@ -366,6 +374,9 @@ struct TA_context
 		verify(tad.End() - tad.thd_root <= (ptrdiff_t)TA_DATA_SIZE);
 		tad.Clear();
 		nextContext = nullptr;
+		gpuTasks.clear();
+		parseError = nullptr;
+		parsed = false;
 		rend.Clear();
 	}
 
@@ -395,6 +406,10 @@ void SetCurrentTARC(u32 addr);
 bool QueueRender(TA_context* ctx);
 TA_context* DequeueRender();
 void FinishRender(TA_context* ctx);
+// Let the emulation thread queue another context without waiting for this one to be rendered
+void ReleaseRenderQueue(TA_context *ctx);
+// Must be called when a released context isn't needed anymore
+void RecycleReleasedContext(TA_context *ctx);
 
 //must be moved to proper header
 void FillBGP(TA_context* ctx);
