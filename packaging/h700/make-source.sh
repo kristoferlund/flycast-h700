@@ -13,8 +13,9 @@ skip=" core/deps/gamesdk core/deps/SDL core/deps/breakpad core/deps/oboe core/de
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/$name"
 git archive HEAD | tar -x -C "$tmp/$name"
-git submodule status | awk '{print $2}' | while read -r path; do
-  [[ "$skip" == *" $path "* ]] && continue
+git submodule status --recursive | awk '{print $2}' | while read -r path; do
+  for s in $skip; do [[ "$path/" == "$s/"* ]] && continue 2; done
+  mkdir -p "$tmp/$name/$path"
   git -C "$path" archive HEAD | tar -x -C "$tmp/$name/$path"
 done
 echo "$commit" >"$tmp/$name/COMMIT"
