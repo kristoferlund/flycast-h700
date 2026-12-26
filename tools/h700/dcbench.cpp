@@ -43,6 +43,7 @@ static void logcb(retro_log_level l, const char* f, ...) {
 }
 static std::map<std::string, bool> asked;
 static uintptr_t get_fbo() { return fbo; }
+static int shutdowns = 0;
 static bool env(unsigned cmd, void* d) {
     switch (cmd) {
     case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: ((retro_log_callback*)d)->log = logcb; return true;
@@ -62,6 +63,7 @@ static bool env(unsigned cmd, void* d) {
         v->value = i == opts.end() ? nullptr : i->second.c_str();
         return v->value != nullptr; }
     case RETRO_ENVIRONMENT_GET_FASTFORWARDING: *(bool*)d = false; return true;
+    case RETRO_ENVIRONMENT_SHUTDOWN: shutdowns++; return true;
     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool*)d = false; return true;
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(unsigned*)d = RETRO_HW_CONTEXT_OPENGLES3; return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER: {
@@ -137,13 +139,13 @@ static void threads(const char* title) {
 }
 int main(int c, char** v) {
     if (c < 3) return 2;
-    int gpuwait = 0, frames = 1200, warm = 0, every = 0; std::string load, csv; std::vector<std::string> mine;
+    int resume = 0, stress = 0, gpuwait = 0, frames = 1200, warm = 0, every = 0; std::string load, csv; std::vector<std::string> mine;
     std::map<int, uint32_t> in; std::map<int, std::string> shots, saves;
     for (int i = 3; i + 1 < c; i += 2) {
         std::string a = v[i], b = v[i + 1];
         auto split = [&](char ch) { auto p = b.find(ch); return std::make_pair(b.substr(0, p), b.substr(p + 1)); };
         if (a == "-n") frames = atoi(b.c_str()); else if (a == "-w") warm = atoi(b.c_str());
-        else if (a == "-F") gpuwait = atoi(b.c_str()); else if (a == "-H") every = atoi(b.c_str()); else if (a == "-L") load = b; else if (a == "-c") csv = b;
+        else if (a == "-X") stress = atoi(b.c_str()); else if (a == "-Y") resume = atoi(b.c_str()); else if (a == "-F") gpuwait = atoi(b.c_str()); else if (a == "-H") every = atoi(b.c_str()); else if (a == "-L") load = b; else if (a == "-c") csv = b;
         else if (a == "-d") dir = b; else if (a == "-v") verbose = atoi(b.c_str());
         else if (a == "-o") { auto p = split('='); opts[p.first] = p.second; mine.push_back(p.first); }
         else if (a == "-i") { auto p = split(':'); in[atoi(p.first.c_str())] = strtoul(p.second.c_str(), 0, 0); }
@@ -171,6 +173,22 @@ int main(int c, char** v) {
     if (!load.empty()) {
         std::ifstream f(load, std::ios::binary);
         std::vector<char> s((std::istreambuf_iterator<char>(f)), {});
+        if (resume) {
+            // Start the game and load the state at once, as a frontend that resumes does. Counts the crashes of the guest.
+            F(retro_unload_game); F(retro_deinit); int bad = 0;
+            for (int i = 0; i < resume; i++) {
+                for (int k = 0; k < 1 + i % 3; k++) retro_run();
+                usleep((i * 7919 % 60) * 1000); // reading the state takes time, and the emulation goes on
+                if (!retro_unserialize(s.data(), s.size())) { puts("RESUME load failed"); return 3; }
+                int b = shutdowns; for (int k = 0; k < 12 && b == shutdowns; k++) { retro_run(); glFlush(); }
+                bad += b != shutdowns;
+                if (hw.context_destroy) hw.context_destroy();
+                retro_unload_game(); if (!retro_load_game(&g)) { puts("RESUME reload failed"); return 3; }
+                retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD); if (hw.context_reset) hw.context_reset();
+            }
+            if (hw.context_destroy) hw.context_destroy(); retro_unload_game(); retro_deinit();
+            printf("RESUME %d of %d failed\n", bad, resume); fflush(stdout); _exit(bad ? 4 : 0);
+        }
         for (int i = 0; i < 3; i++) retro_run();
         if (!retro_unserialize(s.data(), s.size())) { fprintf(stderr, "state load failed\n"); return 1; }
     }
@@ -188,6 +206,20 @@ int main(int c, char** v) {
         auto z = saves.find(i); if (z != saves.end()) { std::vector<char> b(retro_serialize_size()); if (retro_serialize(b.data(), b.size())) std::ofstream(z->second, std::ios::binary).write(b.data(), b.size()); else fprintf(stderr, "save failed\n"); }
     }
     if (cf) fclose(cf);
+    if (stress) {
+        // Random save states, loads, resets and reloads of the game, then a clean exit
+        F(retro_reset); F(retro_unload_game); F(retro_deinit);
+        srand(stress); std::vector<char> st; double end = now(CLOCK_MONOTONIC) + 45; int n[4] = {};
+        while (now(CLOCK_MONOTONIC) < end) {
+            for (int k = rand() % 40; k >= 0; k--) { pad = rand() % 8 ? 0 : (rand() % 2 ? 0x8 : 0x1); retro_run(); glFlush(); }
+            int op = rand() % 20;
+            if (op < 9) { st.resize(retro_serialize_size()); if (!retro_serialize(st.data(), st.size())) { puts("STRESS save failed"); return 3; } n[0]++; }
+            else if (op < 18) { if (!st.empty()) { if (!retro_unserialize(st.data(), st.size())) { puts("STRESS load failed"); return 3; } n[1]++; } }
+            else if (op < 19) { retro_reset(); n[2]++; }
+            else { if (hw.context_destroy) hw.context_destroy(); retro_unload_game(); if (!retro_load_game(&g)) { puts("STRESS reload failed"); return 3; } retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD); if (hw.context_reset) hw.context_reset(); n[3]++; }
+        }
+        if (hw.context_destroy) hw.context_destroy(); retro_unload_game(); retro_deinit(); printf("STRESS ok saves %d loads %d resets %d reloads %d\n", n[0], n[1], n[2], n[3]); fflush(stdout); _exit(0);
+    }
     glFinish();
     double wall = now(CLOCK_MONOTONIC) - t0, cpu = now(CLOCK_PROCESS_CPUTIME_ID) - c0; threads("threads@end");
     std::sort(ms.begin(), ms.end()); auto q = [&](double x) { return ms[std::min(ms.size() - 1, size_t(x * ms.size()))]; };
