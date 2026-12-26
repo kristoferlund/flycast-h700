@@ -62,7 +62,7 @@ static LPVOID(WINAPI *MapViewOfFileEx)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, LPVO
 
 // Please read the POSIX implementation for more information. On Windows this is
 // rather straightforward.
-bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize)
+bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize, u64 guestSpace)
 {
 #ifdef TARGET_UWP
 	if (MapViewOfFileEx == nullptr)

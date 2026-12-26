@@ -161,7 +161,7 @@ static size_t reserved_size;
 // In negative offsets of the pointer (up to FPCB size, usually 65/129MB) the context and jump table
 // can be found. If the platform init returns error, the user is responsible for initializing the
 // memory using a fallback (that is, regular mallocs and falling back to slow memory JIT).
-bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize)
+bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize, u64 guestSpace)
 {
 	// Firt let's try to allocate the shm-backed memory
 	vmem_fd = allocate_shared_filemem(ramSize);
@@ -169,10 +169,11 @@ bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize)
 		return false;
 
 	// Now try to allocate a contiguous piece of memory.
-	reserved_size = 512_MB + sizeof(Sh4RCB) + ARAM_SIZE_MAX + 0x10000;
+	reserved_size = guestSpace + sizeof(Sh4RCB) + ARAM_SIZE_MAX + 0x10000;
 	reserved_base = mem_region_reserve(NULL, reserved_size);
 	if (!reserved_base) {
 		close(vmem_fd);
+		vmem_fd = -1;
 		return false;
 	}
 

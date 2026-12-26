@@ -7,6 +7,7 @@
 #include <set>
 #include <map>
 #include "blockmanager.h"
+#include "idle.h"
 #include "ngen.h"
 
 #include "hw/sh4/sh4_core.h"
@@ -288,15 +289,15 @@ void bm_Reset()
 		// so we have to unlock each region individually
 		if (settings.platform.ram_size == 16_MB)
 		{
-			virtmem::region_unlock(addrspace::ram_base + 0x0C000000, RAM_SIZE);
-			virtmem::region_unlock(addrspace::ram_base + 0x0D000000, RAM_SIZE);
-			virtmem::region_unlock(addrspace::ram_base + 0x0E000000, RAM_SIZE);
-			virtmem::region_unlock(addrspace::ram_base + 0x0F000000, RAM_SIZE);
+			addrspace::unlockRam(0x0C000000, RAM_SIZE);
+			addrspace::unlockRam(0x0D000000, RAM_SIZE);
+			addrspace::unlockRam(0x0E000000, RAM_SIZE);
+			addrspace::unlockRam(0x0F000000, RAM_SIZE);
 		}
 		else
 		{
-			virtmem::region_unlock(addrspace::ram_base + 0x0C000000, RAM_SIZE);
-			virtmem::region_unlock(addrspace::ram_base + 0x0E000000, RAM_SIZE);
+			addrspace::unlockRam(0x0C000000, RAM_SIZE);
+			addrspace::unlockRam(0x0E000000, RAM_SIZE);
 		}
 	}
 	else
@@ -310,7 +311,7 @@ void bm_LockPage(u32 addr, u32 size)
 {
 	addr = addr & (RAM_MASK - PAGE_MASK);
 	if (addrspace::virtmemEnabled())
-		virtmem::region_lock(addrspace::ram_base + 0x0C000000 + addr, size);
+		addrspace::lockRam(0x0C000000 + addr, size);
 	else
 		virtmem::region_lock(&mem_b[addr], size);
 }
@@ -319,7 +320,7 @@ void bm_UnlockPage(u32 addr, u32 size)
 {
 	addr = addr & (RAM_MASK - PAGE_MASK);
 	if (addrspace::virtmemEnabled())
-		virtmem::region_unlock(addrspace::ram_base + 0x0C000000 + addr, size);
+		addrspace::unlockRam(0x0C000000 + addr, size);
 	else
 		virtmem::region_unlock(&mem_b[addr], size);
 }
@@ -343,6 +344,7 @@ void bm_ResetCache()
 	}
 
 	blkmap.clear();
+	idle_reset();
 	// blkmap includes temp blocks as well
 	all_temp_blocks.clear();
 
@@ -367,6 +369,7 @@ void bm_ResetCache()
 
 void bm_ResetTempCache(bool full)
 {
+	idle_reset();
 	if (!full)
 	{
 		for (const auto& block : all_temp_blocks)
@@ -514,6 +517,13 @@ void RuntimeBlockInfo::SetProtectedFlags()
 	}
 }
 
+// True if a write to this page may discard blocks
+bool bm_IsCodePage(u32 addr)
+{
+	addr = (addr & RAM_MASK) / PAGE_SIZE;
+	return !unprotected_pages[addr] && !blocks_per_page[addr].empty();
+}
+
 void bm_RamWriteAccess(u32 addr)
 {
 	addr &= RAM_MASK;
@@ -540,10 +550,8 @@ u32 bm_getRamOffset(void *p)
 #ifndef __SWITCH__
 	if (addrspace::virtmemEnabled())
 	{
-		if ((u8 *)p < addrspace::ram_base || (u8 *)p >= addrspace::ram_base + 0x20000000)
-			return -1;
-		u32 addr = (u8*)p - addrspace::ram_base;
-		if (!IsOnRam(addr))
+		const u32 addr = addrspace::getRegionOffset(p);
+		if (addr == (u32)-1 || !IsOnRam(addr))
 			return -1;
 		return addr & RAM_MASK;
 	}

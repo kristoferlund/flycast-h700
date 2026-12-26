@@ -24,7 +24,8 @@ struct Mapping {
 
 // Platform specific vmemory API
 // To initialize (maybe) the vmem subsystem
-bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize);
+// guestSpace is the size of the guest address space to reserve.
+bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize, u64 guestSpace = 512_MB);
 // To reset the on-demand allocated pages.
 void reset_mem(void *ptr, unsigned size_bytes);
 // To handle a fault&allocate an ondemand page.

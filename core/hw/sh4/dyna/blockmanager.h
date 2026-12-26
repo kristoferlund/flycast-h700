@@ -95,6 +95,7 @@ static inline bool bm_IsRamPageProtected(u32 addr)
 
 bool bm_RamWriteAccess(void *p);
 void bm_RamWriteAccess(u32 addr);
+bool bm_IsCodePage(u32 addr);
 void bm_LockPage(u32 addr, u32 size = PAGE_SIZE);
 void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE);
 u32 bm_getRamOffset(void *p);

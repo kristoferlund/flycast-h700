@@ -190,6 +190,8 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
 		static FILE *f = getenv("JIT_DUMP") ? fopen(getenv("JIT_DUMP"), "w") : nullptr;
 		if (f != nullptr)
 		{
+			if (ftell(f) == 0)
+				fprintf(f, "BASE %p\n", CodeCache);
 			fprintf(f, "BLOCK %x %x %08x cyc %d ops %d type %d chk %d\n", (u32)((u8 *)rbi->code - CodeCache), rbi->host_code_size,
 					rbi->vaddr, rbi->guest_cycles, rbi->guest_opcodes, rbi->BlockType, block_check);
 			for (const auto& op : rbi->oplist)
@@ -347,6 +349,15 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 	}
 	
 	return (void*)rv;
+}
+
+void DYNACALL rdv_ExitBlock(u8 *code, u32 branch)
+{
+	RuntimeBlockInfoPtr rbi = bm_GetBlock(code);
+	if (!rbi)
+		rbi = bm_GetStaleBlock(code);
+	verify(rbi != nullptr);
+	Sh4cntx.pc = branch ? rbi->BranchBlock : rbi->NextBlock;
 }
 
 void Sh4Recompiler::Reset(bool hard)

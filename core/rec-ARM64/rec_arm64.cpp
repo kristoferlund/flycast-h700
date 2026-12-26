@@ -38,9 +38,11 @@ using namespace vixl::aarch64;
 #include "arm64_unwind.h"
 #include "hw/sh4/sh4_core.h"
 #include "hw/sh4/dyna/ngen.h"
+#include "hw/sh4/dyna/idle.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_rom.h"
 #include "arm64_regalloc.h"
+#include "arm64_sched.h"
 #include "hw/mem/addrspace.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
@@ -53,6 +55,8 @@ struct DynaRBI : RuntimeBlockInfo
 
 	// Host register holding the branch condition (0 or 1) at the end of the block, or -1
 	int condReg = -1;
+	// Compiled without mmu: each exit is a single instruction
+	bool shortExits = false;
 
 private:
 	Sh4Context& sh4ctx;
@@ -75,6 +79,8 @@ static DynaCode *checkBlockFpu;
 static DynaCode *linkBlockGenericStub;
 static DynaCode *linkBlockBranchStub;
 static DynaCode *linkBlockNextStub;
+static DynaCode *exitBlockBranchStub;
+static DynaCode *exitBlockNextStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
 
@@ -91,6 +97,10 @@ static DynaCode *writeStub[3][STUB_GREGS];
 static DynaCode *writeStubF[STUB_FREGS];
 static DynaCode *writeStub64[STUB_FREGS][STUB_FREGS];
 static DynaCode *sqStub[STUB_GREGS];
+// With a full address space, an access is a single instruction and it's replaced by a call to one of these.
+// They take the address in any register: w0 or w19-w26.
+enum DirectAccess { DA_Read8, DA_Read16, DA_Read32, DA_ReadF, DA_Write8, DA_Write16, DA_Write32, DA_WriteF, DA_Sq, DA_SqF, DA_Count };
+static DynaCode *directStub[DA_Count][STUB_GREGS + 1][STUB_GREGS];
 static DynaCode *sqStubF[STUB_FREGS];
 static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
 
@@ -293,6 +303,7 @@ public:
 		// The call is out of line so that the common case doesn't take a branch
 		Label sched_call;
 		Label cycles_remaining;
+		const ptrdiff_t prologueOffset = GetBuffer()->GetCursorOffset();
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Tbnz(w1, 31, &sched_call);
 		Bind(&cycles_remaining);
@@ -333,13 +344,14 @@ public:
 			case shop_jcond:
 			case shop_jdyn:
 				{
-					const Register rd = regalloc.MapRegister(op.rd);
+					// The value is kept in w29 for the branching at the end of the block.
+					// It isn't written to the context without mmu. See Arm64RegAlloc::Writeback()
 					if (op.rs2.is_imm())
-						Add(rd, regalloc.MapRegister(op.rs1), op.rs2._imm);
+						Add(w29, regalloc.MapRegister(op.rs1), op.rs2._imm);
 					else
-						Mov(rd, regalloc.MapRegister(op.rs1));
-					// Save it for the branching at the end of the block
-					Mov(w29, rd);
+						Mov(w29, regalloc.MapRegister(op.rs1));
+					if (mmu_enabled())
+						Mov(regalloc.MapRegister(op.rd), w29);
 				}
 				break;
 
@@ -1005,6 +1017,7 @@ public:
 		}
 		DynaRBI *rbi = static_cast<DynaRBI *>(block);
 		rbi->condReg = -1;
+		rbi->shortExits = !mmu_enabled();
 		if (block->BlockType == BET_Cond_0 || block->BlockType == BET_Cond_1)
 		{
 			// Use the value in the host register instead of loading back what was just stored
@@ -1028,10 +1041,58 @@ public:
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
 		Mov(w1, w0);
+		const ptrdiff_t returnOffset = GetBuffer()->GetCursorOffset();
 		B(&cycles_remaining);
 
+		FinalizeCode();
+		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
+			ScheduleBlock(prologueOffset, block->relink_offset, returnOffset);
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
+	}
+
+	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd, ptrdiff_t returnOffset)
+	{
+		u32 *prologue = GetBuffer()->GetOffsetAddress<u32 *>(prologueOffset);
+		// The prologue is ldr w1 / tbnz / sub / str. The body starts after the tbnz
+		u32 *body = prologue + 2;
+		u32 *end = GetBuffer()->GetOffsetAddress<u32 *>(bodyEnd);
+		verify((prologue[1] & 0xFF00001F) == 0x37000001);
+		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr));
+		scheduler.run(body, end);
+
+		// Move up to 2 loads of guest registers between the load of the cycle counter and the test.
+		// The host registers they use are preserved when the test calls the scheduler.
+		int moved = 0;
+		for (u32 *p = body; p < end && p < body + 10 && moved < 2; p++)
+		{
+			bool independent = true;
+			for (u32 *q = prologue + 1 + moved + 1; q < p && independent; q++)
+				independent = scheduler.independent(*q, *p);
+			if (!independent)
+			{
+				// the scheduler doesn't know this instruction or it's needed
+				if (!scheduler.isKnown(*p))
+					break;
+				continue;
+			}
+			if (!scheduler.isKnown(*p))
+				break;
+			if (!scheduler.isStateLoad(*p))
+				continue;
+			u32 *dest = prologue + 1 + moved;
+			std::rotate(dest, p, p + 1);
+			moved++;
+		}
+		if (moved > 0)
+		{
+			// Fix the offset of the test and the return branch
+			u32& test = prologue[1 + moved];
+			test = (test & ~(0x3FFF << 5)) | ((((test >> 5) & 0x3FFF) - moved) & 0x3FFF) << 5;
+			u32& ret = *GetBuffer()->GetOffsetAddress<u32 *>(returnOffset);
+			verify((ret & 0xFC000000) == 0x14000000);
+			ret = (ret & 0xFC000000) | ((ret + moved) & 0x03FFFFFF);
+		}
 	}
 
 	void canonStart(const shil_opcode *op)
@@ -1215,43 +1276,47 @@ public:
 			Nop();
 	}
 
+	// Number of instructions reserved for each static exit of a block
+	static int blockExitSize(RuntimeBlockInfo *block) {
+		return static_cast<DynaRBI *>(block)->shortExits ? 1 : 4;
+	}
+
+	void GenBlockExit(RuntimeBlockInfo *block, bool branch)
+	{
+		const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + blockExitSize(block) * kInstructionSize;
+		RuntimeBlockInfo *target = branch ? block->pBranchBlock : block->pNextBlock;
+#ifdef NO_BLOCK_LINKING
+		const bool linking = false;
+#else
+		const bool linking = true;
+#endif
+		// The CpuRunning tests are needed when transitioning to disabled mmu
+		if (linking && target != nullptr)
+			GenBranch((DynaCode *)target->code);
+		else if (linking && !mmu_enabled() && sh4ctx.CpuRunning)
+			GenCall(branch ? linkBlockBranchStub : linkBlockNextStub);
+		else if (blockExitSize(block) == 1)
+			GenCall(branch ? exitBlockBranchStub : exitBlockNextStub);
+		else
+		{
+			Mov_2ops(w29, branch ? block->BranchBlock : block->NextBlock);
+			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+			GenBranch(arm64_no_update);
+		}
+		while (GetBuffer()->GetCursorOffset() < endOffset)
+			Nop();
+	}
+
 	u32 RelinkBlock(RuntimeBlockInfo *block)
 	{
 		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
-		// The CpuRunning tests are needed when transitioning to disabled mmu
 		switch (block->BlockType)
 		{
 
 		case BET_StaticJump:
 		case BET_StaticCall:
 			// next_pc = block->BranchBlock;
-#ifndef NO_BLOCK_LINKING
-			if (block->pBranchBlock != NULL)
-			{
-				GenBranch((DynaCode *)block->pBranchBlock->code);
-				Nop();
-				Nop();
-				Nop();
-			}
-			else
-			{
-				if (!mmu_enabled() && sh4ctx.CpuRunning)
-				{
-					GenCall(linkBlockGenericStub);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-#else
-			{
-#endif
-				{
-					Mov_2ops(w29, block->BranchBlock);
-					Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-					GenBranch(arm64_no_update);
-				}
-			}
+			GenBlockExit(block, true);
 			break;
 
 		case BET_Cond_0:
@@ -1270,69 +1335,38 @@ public:
 				else
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
 
-				Label branch_not_taken;
-
-				if (block->BlockType & 1)
-					Cbz(cond, &branch_not_taken);
-				else
-					Cbnz(cond, &branch_not_taken);
+				// The code must always have the same size
+				const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + (1 + 2 * blockExitSize(block)) * kInstructionSize;
+				bool branchDone = false;
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
-					GenBranch((DynaCode *)block->pBranchBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
+					// Branch directly to the target if it's close enough
+					const ptrdiff_t offset = (uintptr_t)block->pBranchBlock->code - GetCursorAddress<uintptr_t>();
+					if (offset >= -1024 * 1024 && offset < 1024 * 1024)
 					{
-						GenCall(linkBlockBranchStub);
-						Nop();
-						Nop();
-						Nop();
+						if (block->BlockType & 1)
+							cbnz(cond, offset >> 2);
+						else
+							cbz(cond, offset >> 2);
+						branchDone = true;
 					}
-					else
-#else
-				{
+				}
 #endif
-					{
-						Mov_2ops(w29, block->BranchBlock);
-						Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-						GenBranch(arm64_no_update);
-					}
-				}
-
-				Bind(&branch_not_taken);
-
-#ifndef NO_BLOCK_LINKING
-				if (block->pNextBlock != NULL)
+				if (!branchDone)
 				{
-					GenBranch((DynaCode *)block->pNextBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
-					{
-						GenCall(linkBlockNextStub);
-						Nop();
-						Nop();
-						Nop();
-					}
+					Label branch_not_taken;
+					if (block->BlockType & 1)
+						Cbz(cond, &branch_not_taken);
 					else
-#else
-				{
-#endif
-					{
-						Mov_2ops(w29, block->NextBlock);
-						Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-						GenBranch(arm64_no_update);
-					}
+						Cbnz(cond, &branch_not_taken);
+					GenBlockExit(block, true);
+					Bind(&branch_not_taken);
 				}
+				GenBlockExit(block, false);
+				// Never executed
+				while (GetBuffer()->GetCursorOffset() < endOffset)
+					Nop();
 			}
 			break;
 
@@ -1580,7 +1614,10 @@ public:
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
 		Cbz(w0, &end_mainloop);
 		Mov(x29, lr);				// Save link register in case we return
-		GenCallRuntime(UpdateSystem_INTC);
+		if (mmu_enabled())
+			GenCallRuntime(UpdateSystem_INTC);
+		else
+			GenCallRuntime(idle_updateSystem);
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
@@ -1658,6 +1695,18 @@ public:
 		Sub(x0, lr, 4);	// go before the call
 		GenCallRuntime(rdv_LinkBlock);	// returns an RX addr
 		Br(x0);
+
+		// Leave a block that can't be linked: cpu stopped or mmu just enabled
+		exitBlockBranchStub = GetCursorAddress<DynaCode *>();
+		Label exitBlockShared;
+		Mov(w1, 1);
+		B(&exitBlockShared);
+		exitBlockNextStub = GetCursorAddress<DynaCode *>();
+		Mov(w1, 0);
+		Bind(&exitBlockShared);
+		Sub(x0, lr, 4);
+		GenCallRuntime(rdv_ExitBlock);
+		B(&do_interrupts);
 
 		// Store Queue write handlers
 		Label writeStoreQueue32Label;
@@ -1775,6 +1824,57 @@ public:
 				B(storeQueue64);
 			}
 		}
+		if (!addrspace::fullSpace)
+			return;
+		static_assert(STUB_GREGS == STUB_FREGS);
+		for (int access = 0; access < DA_Count; access++)
+			for (int a = 0; a <= STUB_GREGS; a++)
+				for (int v = 0; v < STUB_GREGS; v++)
+				{
+					const Register addr(a == 0 ? 0 : FIRST_GREG + a - 1, 32);
+					DynaCode *stub = nullptr;
+					switch (access)
+					{
+					case DA_Read8:
+					case DA_Read16:
+					case DA_Read32:
+						stub = readStub[access - DA_Read8][v];
+						break;
+					case DA_ReadF:
+						stub = readStubF[v];
+						break;
+					case DA_Write8:
+					case DA_Write16:
+					case DA_Write32:
+						stub = writeStub[access - DA_Write8][v];
+						break;
+					case DA_Sq:
+						stub = writeStub[2][v];
+						break;
+					case DA_WriteF:
+					case DA_SqF:
+						stub = writeStubF[v];
+						break;
+					}
+					directStub[access][a][v] = GetCursorAddress<DynaCode *>();
+					if (access == DA_Sq || access == DA_SqF)
+					{
+						Label notStoreQueue;
+						Lsr(w1, addr, 26);
+						Cmp(w1, 0x38);
+						B(&notStoreQueue, ne);
+						And(x1, addr.X(), 0x3f);
+						if (access == DA_Sq)
+							Str(Register(FIRST_GREG + v, 32), MemOperand(x28, x1));
+						else
+							Str(VRegister(FIRST_FREG + v, 32), MemOperand(x28, x1));
+						Ret();
+						Bind(&notStoreQueue);
+					}
+					if (a != 0)
+						Mov(w0, addr);
+					GenBranch(stub);
+				}
 	}
 
 	void GenWriteStoreQueue(u32 size)
@@ -2076,23 +2176,31 @@ private:
 			return false;
 
 		const Register& addr = GenMemAddr(op);
-		Ubfx(x1, addr.X(), 0, 29);
+		// Without the region bits, unless the whole guest address space is mapped
+		MemOperand mem(x27, x1);
+		if (addrspace::fullSpace)
+			mem = MemOperand(x27, addr, UXTW);
+		else
+			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
 		{
 		case 1:
-			Ldrsb(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			Ldrsb(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 2:
-			Ldrsh(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+			Ldrsh(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 4:
 			if (regalloc.IsAllocf(op.rd))
-				Ldr(regalloc.MapVRegister(op.rd), MemOperand(x27, x1));
+				Ldr(regalloc.MapVRegister(op.rd), mem);
 			else
-				Ldr(regalloc.MapRegister(op.rd), MemOperand(x27, x1));
+				Ldr(regalloc.MapRegister(op.rd), mem);
 			break;
 		case 8:
-			Add(x1, x27, x1);
+			if (addrspace::fullSpace)
+				Add(x1, x27, Operand(addr, UXTW));
+			else
+				Add(x1, x27, x1);
 			Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
 			break;
 		default:
@@ -2114,23 +2222,31 @@ private:
 			return false;
 
 		const Register& addr = GenMemAddr(op);
-		Ubfx(x1, addr.X(), 0, 29);
+		// Without the region bits, unless the whole guest address space is mapped
+		MemOperand mem(x27, x1);
+		if (addrspace::fullSpace)
+			mem = MemOperand(x27, addr, UXTW);
+		else
+			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
 		{
 		case 1:
-			Strb(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			Strb(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 2:
-			Strh(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+			Strh(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 4:
 			if (regalloc.IsAllocf(op.rs2))
-				Str(regalloc.MapVRegister(op.rs2), MemOperand(x27, x1));
+				Str(regalloc.MapVRegister(op.rs2), mem);
 			else
-				Str(regalloc.MapRegister(op.rs2), MemOperand(x27, x1));
+				Str(regalloc.MapRegister(op.rs2), mem);
 			break;
 		case 8:
-			Add(x1, x27, x1);
+			if (addrspace::fullSpace)
+				Add(x1, x27, Operand(addr, UXTW));
+			else
+				Add(x1, x27, x1);
 			Stp(regalloc.MapVRegister(op.rs2, 0), regalloc.MapVRegister(op.rs2, 1), MemOperand(x1));
 			break;
 		default:
@@ -2681,11 +2797,49 @@ public:
 	}
 
 private:
+	// Rewrite "ldr/str rV, [x27, wA, uxtw]" to "bl <stub>"
+	bool rewriteFullSpace(host_context_t &context, u32 *code_ptr, u32 armv8_op)
+	{
+		int access;
+		bool isFloat = false;
+		switch (armv8_op & 0xFFE00000)
+		{
+		case 0x38E00000: access = DA_Read8; break;		// ldrsb w
+		case 0x78E00000: access = DA_Read16; break;		// ldrsh w
+		case 0xB8600000: access = DA_Read32; break;		// ldr w
+		case 0xBC600000: access = DA_ReadF; isFloat = true; break;	// ldr s
+		case 0x38200000: access = DA_Write8; break;		// strb
+		case 0x78200000: access = DA_Write16; break;	// strh
+		case 0xB8200000: access = DA_Write32; break;	// str w
+		case 0xBC200000: access = DA_WriteF; isFloat = true; break;	// str s
+		default: return false;
+		}
+		const int value = (int)(armv8_op & 31) - (isFloat ? FIRST_FREG : FIRST_GREG);
+		const int addrReg = (armv8_op >> 16) & 31;
+		const int addr = addrReg == 0 ? 0 : addrReg - FIRST_GREG + 1;
+		if (value < 0 || value >= STUB_GREGS || addr < 0 || addr > STUB_GREGS)
+			return false;
+		if (((u32)context.x[addrReg] >> 26) == 0x38)
+		{
+			if (access == DA_Write32)
+				access = DA_Sq;
+			else if (access == DA_WriteF)
+				access = DA_SqF;
+		}
+		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+		assembler.GenCall(directStub[access][addr][value]);
+		assembler.Finalize(true);
+		context.pc = (uintptr_t)CC_RW2RX(code_ptr);
+		return true;
+	}
+
 	// Rewrite the accesses generated by GenReadMemoryDirect() and GenWriteMemoryDirect()
 	bool rewriteDirect(host_context_t &context, u32 *code_ptr, u32 armv8_op)
 	{
 		const int rt = armv8_op & 31;
 		DynaCode *stub = nullptr;
+		if (addrspace::fullSpace && (armv8_op & 0x0020FFE0) == 0x00204B60)
+			return rewriteFullSpace(context, code_ptr, armv8_op);
 		bool pair = false;
 		bool write32 = false;
 		DynaCode *storeQueueStub = nullptr;
@@ -2759,14 +2913,27 @@ private:
 			return false;
 
 		u32 *code_rewrite = code_ptr - (pair ? 2 : 1);
-		// ubfx x1, xA, #0, #29
-		verify((*code_rewrite & 0xFFFFFC1F) == 0xD3407001);
-		const int addrReg = (*code_rewrite >> 5) & 31;
+		int addrReg;
+		if (addrspace::fullSpace)
+		{
+			if (!pair)
+				return false;
+			// add x1, x27, wA, uxtw
+			code_rewrite++;
+			verify((*code_rewrite & 0xFFE0FFFF) == 0x8B204361);
+			addrReg = (*code_rewrite >> 16) & 31;
+		}
+		else
+		{
+			// ubfx x1, xA, #0, #29
+			verify((*code_rewrite & 0xFFFFFC1F) == 0xD3407001);
+			addrReg = (*code_rewrite >> 5) & 31;
+		}
 		if (write32 && ((u32)context.x[addrReg] >> 26) == 0x38)
 			stub = storeQueueStub;
 
 		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_rewrite);
-		assembler.GenDirectCall(addrReg, stub, pair);
+		assembler.GenDirectCall(addrReg, stub, pair && !addrspace::fullSpace);
 		assembler.Finalize(true);
 		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);
 
@@ -2805,6 +2972,9 @@ void Arm64RegAlloc::Preload(u32 reg, eReg nreg)
 }
 void Arm64RegAlloc::Writeback(u32 reg, eReg nreg)
 {
+	if (reg == reg_pc_dyn && !mmu_enabled())
+		// Only used at the end of the block, from w29
+		return;
 	assembler->Str(Register(nreg, 32), assembler->sh4_context_mem_operand((Sh4RegType)reg));
 }
 void Arm64RegAlloc::Preload_FPU(u32 reg, eFReg nreg)
