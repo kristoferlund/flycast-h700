@@ -27,34 +27,44 @@
 
 #include <cstring>
 #include <iterator>
-#include <vector>
+#include <memory>
 
 namespace
 {
 
+// Compact and without branches to select the operands: this runs a lot, with cold caches
 struct Operand
 {
-	bool isImm;
-	u32 value;	// immediate, or index of the 32-bit word in Sh4Context
-
-	u32 get(const u32 *regs) const {
-		return isImm ? value : regs[value];
-	}
+	u8 imm;		// 0: index of a 32-bit word in Sh4Context, 1: index in the immediate values of the block
+	u8 index;
 };
 
 struct IdleOp
 {
-	shilop op;
-	u32 size;
-	u32 rd;
+	u8 op;
+	u8 size;
+	u8 rd;
+	bool addImm;	// jdyn with an offset
 	Operand rs1, rs2, rs3;
 };
+
+constexpr size_t MaxBlockOps = 24;
+
+struct IdleCode
+{
+	u32 count;
+	u32 immCount;
+	u32 imms[MaxBlockOps * 3 + 1];	// the first one is 0
+	IdleOp ops[MaxBlockOps];
+};
+static_assert(sizeof(Sh4Context) / 4 <= 256);
+static_assert(shop_max <= 256);
 
 // One cache line
 struct alignas(64) IdleBlock
 {
-	void *code = nullptr;
 	u32 pc = 1;		// impossible value
+	u32 generation = 0;
 	bool pure = false;
 	bool hasJcond;
 	u16 skipCount = 0;
@@ -63,48 +73,56 @@ struct alignas(64) IdleBlock
 	BlockEndType type;
 	u32 branch;
 	u32 next;
-	std::vector<IdleOp> ops;
+	u32 opCount;
+	// Immediate values followed by the instructions
+	std::unique_ptr<u32[]> code;
+
+	const u32 *imms() const { return code.get(); }
+	const IdleOp *ops() const { return (const IdleOp *)&code[immCount]; }
+	u32 immCount;
 };
 
-constexpr u32 CacheSize = 1024;
+constexpr u32 CacheSize = 4096;
 constexpr int MaxLoopBlocks = 24;
-constexpr size_t MaxBlockOps = 24;
 
 IdleBlock cache[CacheSize];
 
 // Where the last time slices ended. A guest that waits is found at the same few places again and again,
 // so this keeps the cost close to nothing when it is busy.
-alignas(64) u32 recentPcs[16];
+// Bit 0 is set if the block isn't part of an idle loop.
+alignas(64) u32 recentPcs[32];
 
-inline bool seenRecently(u32 pc)
-{
-	u32& recent = recentPcs[((pc >> 1) ^ (pc >> 5)) % std::size(recentPcs)];
-	if (recent == pc)
-		return true;
-	recent = pc;
-	return false;
+inline u32& recentPc(u32 pc) {
+	return recentPcs[((pc >> 1) ^ (pc >> 6)) % std::size(recentPcs)];
 }
 
-bool convert(const shil_param& prm, Operand& out)
+// Changes when blocks are discarded
+u32 generation = 1;
+
+bool convert(const shil_param& prm, IdleCode& code, Operand& out)
 {
 	if (prm.is_null()) {
-		out = { true, 0 };
+		out = { 1, 0 };
 		return true;
 	}
 	if (prm.is_imm()) {
-		out = { true, prm._imm };
+		out = { 1, (u8)code.immCount };
+		code.imms[code.immCount++] = prm._imm;
 		return true;
 	}
 	if (!prm.is_r32())
 		return false;
-	out = { false, prm.reg_offset() / 4 };
+	out = { 0, (u8)(prm.reg_offset() / 4) };
 	return true;
 }
 
-bool isPure(const RuntimeBlockInfo& block, std::vector<IdleOp>& ops)
+bool isPure(const RuntimeBlockInfo& block, IdleCode& code)
 {
+	code.count = 0;
+	code.immCount = 1;
+	code.imms[0] = 0;
 	// Blocks that check their own code are left alone
-	if (!block.read_only || block.temp_block || block.guest_cycles == 0 || block.guest_cycles > SH4_TIMESLICE
+	if ((!block.read_only && !block.tracked) || block.temp_block || block.guest_cycles == 0 || block.guest_cycles > SH4_TIMESLICE
 			|| block.oplist.size() > MaxBlockOps)
 		return false;
 	switch (block.BlockType)
@@ -154,35 +172,36 @@ bool isPure(const RuntimeBlockInfo& block, std::vector<IdleOp>& ops)
 		default:
 			return false;
 		}
-		IdleOp iop{};
-		iop.op = op.op;
-		iop.size = op.size;
-		if (!convert(op.rs1, iop.rs1) || !convert(op.rs2, iop.rs2) || !convert(op.rs3, iop.rs3))
+		IdleOp& iop = code.ops[code.count++];
+		iop = {};
+		iop.op = (u8)op.op;
+		iop.size = (u8)op.size;
+		iop.addImm = op.rs2.is_imm();
+		if (!convert(op.rs1, code, iop.rs1) || !convert(op.rs2, code, iop.rs2) || !convert(op.rs3, code, iop.rs3))
 			return false;
 		if (op.op != shop_writem)
 		{
 			if (!op.rd.is_r32() || !op.rd2.is_null())
 				return false;
-			iop.rd = op.rd.reg_offset() / 4;
+			iop.rd = (u8)(op.rd.reg_offset() / 4);
 		}
-		ops.push_back(iop);
 	}
 	return true;
 }
 
 IdleBlock *getBlock(u32 pc)
 {
-	void *code = (void *)bm_GetCodeByVAddr(pc);
-	IdleBlock& entry = cache[(pc >> 1) % CacheSize];
-	if (entry.pc != pc || entry.code != code)
+	IdleBlock& entry = cache[((pc >> 1) ^ (pc >> 13)) % CacheSize];
+	if (entry.pc != pc || entry.generation != generation)
 	{
-		if (code == (void *)ngen_FailedToFindBlock)
+		void *hostCode = (void *)bm_GetCodeByVAddr(pc);
+		if (hostCode == (void *)ngen_FailedToFindBlock)
 			return nullptr;
-		RuntimeBlockInfoPtr block = bm_GetBlock(code);
+		RuntimeBlockInfoPtr block = bm_GetBlock(hostCode);
 		if (block == nullptr)
 			return nullptr;
 		entry.pc = pc;
-		entry.code = code;
+		entry.generation = generation;
 		entry.failures = 0;
 		entry.skipCount = 0;
 		entry.type = block->BlockType;
@@ -190,8 +209,16 @@ IdleBlock *getBlock(u32 pc)
 		entry.cycles = block->guest_cycles;
 		entry.branch = block->BranchBlock;
 		entry.next = block->NextBlock;
-		entry.ops.clear();
-		entry.pure = isPure(*block, entry.ops);
+		IdleCode code;
+		entry.pure = isPure(*block, code);
+		if (entry.pure)
+		{
+			entry.immCount = code.immCount;
+			entry.opCount = code.count;
+			entry.code = std::make_unique<u32[]>(code.immCount + (code.count * sizeof(IdleOp) + 3) / 4);
+			memcpy(&entry.code[0], code.imms, code.immCount * 4);
+			memcpy(&entry.code[code.immCount], code.ops, code.count * sizeof(IdleOp));
+		}
 	}
 	return entry.pure ? &entry : nullptr;
 }
@@ -204,16 +231,20 @@ inline bool isPlainRam(u32 addr, u32 size) {
 bool runBlock(const IdleBlock& block, Sh4Context& ctx, u32& nextPc)
 {
 	u32 * const regs = (u32 *)&ctx;
-	for (const IdleOp& op : block.ops)
+	const u32 * const sources[] = { regs, block.imms() };
+	auto get = [&sources](Operand o) { return sources[o.imm][o.index]; };
+	const IdleOp *end = block.ops() + block.opCount;
+	for (const IdleOp *pop = block.ops(); pop != end; pop++)
 	{
-		const u32 a = op.rs1.get(regs);
-		const u32 b = op.rs2.get(regs);
+		const IdleOp& op = *pop;
+		const u32 a = get(op.rs1);
+		const u32 b = get(op.rs2);
 		u32 r;
 		switch (op.op)
 		{
 		case shop_mov32: r = a; break;
 		case shop_jcond:
-		case shop_jdyn: r = op.rs2.isImm ? a + b : a; break;
+		case shop_jdyn: r = op.addImm ? a + b : a; break;
 		case shop_and: r = a & b; break;
 		case shop_or: r = a | b; break;
 		case shop_xor: r = a ^ b; break;
@@ -235,7 +266,7 @@ bool runBlock(const IdleBlock& block, Sh4Context& ctx, u32& nextPc)
 		case shop_readm:
 		case shop_writem:
 			{
-				const u32 addr = a + op.rs3.get(regs);
+				const u32 addr = a + get(op.rs3);
 				if (!isPlainRam(addr, op.size))
 					return false;
 				const void *p = &mem_b[addr & RAM_MASK];
@@ -330,11 +361,18 @@ int DYNACALL idle_updateSystem()
 	Sh4Context& ctx = Sh4cntx;
 	if (ctx.sh4_sched_next < SH4_TIMESLICE || ctx.cycle_counter < 0 || ctx.interrupt_pend != 0 || !ctx.CpuRunning)
 		return 0;
-	if (!seenRecently(ctx.pc))
+	u32& recent = recentPc(ctx.pc);
+	if (recent != ctx.pc)
+	{
+		if (recent != (ctx.pc | 1))
+			recent = ctx.pc;
 		return 0;
+	}
 	IdleBlock *block = getBlock(ctx.pc);
-	if (block == nullptr)
+	if (block == nullptr) {
+		recent |= 1;
 		return 0;
+	}
 	if (block->skipCount != 0) {
 		block->skipCount--;
 		return 0;
@@ -353,11 +391,9 @@ int DYNACALL idle_updateSystem()
 
 void idle_reset()
 {
-	for (IdleBlock& block : cache)
-	{
-		block.pc = 1;
-		block.code = nullptr;
-		block.pure = false;
-	}
+	generation++;
+	// The new blocks may be different
+	for (u32& pc : recentPcs)
+		pc = 0;
 }
 #endif

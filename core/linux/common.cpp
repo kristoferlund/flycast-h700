@@ -45,6 +45,19 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 	// Ram watcher for net rollback
 	if (memwatch::writeAccess(si->si_addr))
 		return;
+#if FEAT_SHREC == DYNAREC_JIT
+	// data write in a page that also contains code
+	if (bm_IsTrackedData(si->si_addr))
+	{
+		host_context_t ctx;
+		context_from_segfault(&ctx, segfault_ctx);
+		if (sh4Dynarec->rewriteTrackedWrite(ctx))
+		{
+			context_to_segfault(&ctx, segfault_ctx);
+			return;
+		}
+	}
+#endif
 	// code protection in RAM
 	if (bm_RamWriteAccess(si->si_addr))
 		return;

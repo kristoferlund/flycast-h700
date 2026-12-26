@@ -47,6 +47,8 @@ using namespace vixl::aarch64;
 #include "oslib/virtmem.h"
 #include "emulator.h"
 
+static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable);
+
 struct DynaRBI : RuntimeBlockInfo
 {
 	DynaRBI(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer)
@@ -57,6 +59,20 @@ struct DynaRBI : RuntimeBlockInfo
 	int condReg = -1;
 	// Compiled without mmu: each exit is a single instruction
 	bool shortExits = false;
+	// Offset of the code that checks the block if it's tracked. The first instruction is replaced by a branch
+	// to this offset when the block must be checked
+	u32 checkOffset = 0;
+
+	void EnableCheck() override
+	{
+		if (checkOffset == 0)
+			return;
+		jitWriteProtect(codeBuffer, false);
+		u32 *start = (u32 *)code;
+		*start = 0x14000000 | (checkOffset / 4);	// b
+		virtmem::flush_cache(CC_RW2RX(start), CC_RW2RX(start + 1), start, start + 1);
+		jitWriteProtect(codeBuffer, true);
+	}
 
 private:
 	Sh4Context& sh4ctx;
@@ -100,6 +116,8 @@ static DynaCode *sqStub[STUB_GREGS];
 // With a full address space, an access is a single instruction and it's replaced by a call to one of these.
 // They take the address in any register: w0 or w19-w26.
 enum DirectAccess { DA_Read8, DA_Read16, DA_Read32, DA_ReadF, DA_Write8, DA_Write16, DA_Write32, DA_WriteF, DA_Sq, DA_SqF, DA_Count };
+static DynaCode *trackedStub[3][STUB_GREGS + 1][STUB_GREGS + 1];	// size 1, 2, 4. The value can also be in w1
+static DynaCode *trackedStubF[STUB_GREGS + 1][STUB_FREGS];
 static DynaCode *directStub[DA_Count][STUB_GREGS + 1][STUB_GREGS];
 static DynaCode *sqStubF[STUB_FREGS];
 static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
@@ -108,6 +126,11 @@ static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
 static constexpr int FRAME_SIZE = 176;
 static constexpr int FRAME_LR = 160;
 static constexpr int FRAME_FPCB = 168;
+
+// Holds Sh4Context::cycle_counter when the mmu is disabled. The value in the context is updated before calling
+// a function and read back after, since it may use it (timers) or change it (Sh4Interpreter::Stop() when a register
+// write ends the frame).
+#define CYCLES_REG w26
 
 static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
 {
@@ -294,7 +317,7 @@ public:
 		//printf("REC-ARM64 compiling %08x\n", block->addr);
 		jitWriteProtect(codeBuffer, false);
 		this->block = block;
-		CheckBlock(force_checks, block);
+		CheckBlock(force_checks && !block->tracked, block);
 		
 		// run register allocator
 		regalloc.DoAlloc(block);
@@ -304,12 +327,16 @@ public:
 		Label sched_call;
 		Label cycles_remaining;
 		const ptrdiff_t prologueOffset = GetBuffer()->GetCursorOffset();
-		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Tbnz(w1, 31, &sched_call);
+		if (mmu_enabled())
+			Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		// Without mmu, the cycle counter stays in a register between blocks
+		const Register cycles = mmu_enabled() ? w1 : CYCLES_REG;
+		Tbnz(cycles, 31, &sched_call);
 		Bind(&cycles_remaining);
 
-		Sub(w1, w1, block->guest_cycles);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Sub(cycles, cycles, block->guest_cycles);
+		if (mmu_enabled())
+			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
@@ -816,7 +843,9 @@ public:
 					else
 					{
 						Ldr(x9, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+						SaveCycles();
 						Blr(x9);
+						LoadCycles();
 					}
 					Bind(&not_sqw);
 				}
@@ -1040,59 +1069,45 @@ public:
 		Bind(&sched_call);
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
-		Mov(w1, w0);
-		const ptrdiff_t returnOffset = GetBuffer()->GetCursorOffset();
+		if (mmu_enabled())
+			Mov(w1, w0);
 		B(&cycles_remaining);
+		if (force_checks && block->tracked)
+		{
+			verify(prologueOffset == 0);
+			rbi->checkOffset = (u32)GetBuffer()->GetCursorOffset();
+			CheckBlock(true, block);
+			// This replaces the first instruction
+			Tbnz(CYCLES_REG, 31, &sched_call);
+			B(&cycles_remaining);
+		}
 
 		FinalizeCode();
 		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
-			ScheduleBlock(prologueOffset, block->relink_offset, returnOffset);
+			ScheduleBlock(prologueOffset, block->relink_offset);
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
 	}
 
-	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd, ptrdiff_t returnOffset)
+	void SaveCycles()
+	{
+		if (!mmu_enabled())
+			Str(CYCLES_REG, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void LoadCycles()
+	{
+		if (!mmu_enabled())
+			Ldr(CYCLES_REG, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd)
 	{
 		u32 *prologue = GetBuffer()->GetOffsetAddress<u32 *>(prologueOffset);
-		// The prologue is ldr w1 / tbnz / sub / str. The body starts after the tbnz
-		u32 *body = prologue + 2;
 		u32 *end = GetBuffer()->GetOffsetAddress<u32 *>(bodyEnd);
-		verify((prologue[1] & 0xFF00001F) == 0x37000001);
-		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr));
-		scheduler.run(body, end);
-
-		// Move up to 2 loads of guest registers between the load of the cycle counter and the test.
-		// The host registers they use are preserved when the test calls the scheduler.
-		int moved = 0;
-		for (u32 *p = body; p < end && p < body + 10 && moved < 2; p++)
-		{
-			bool independent = true;
-			for (u32 *q = prologue + 1 + moved + 1; q < p && independent; q++)
-				independent = scheduler.independent(*q, *p);
-			if (!independent)
-			{
-				// the scheduler doesn't know this instruction or it's needed
-				if (!scheduler.isKnown(*p))
-					break;
-				continue;
-			}
-			if (!scheduler.isKnown(*p))
-				break;
-			if (!scheduler.isStateLoad(*p))
-				continue;
-			u32 *dest = prologue + 1 + moved;
-			std::rotate(dest, p, p + 1);
-			moved++;
-		}
-		if (moved > 0)
-		{
-			// Fix the offset of the test and the return branch
-			u32& test = prologue[1 + moved];
-			test = (test & ~(0x3FFF << 5)) | ((((test >> 5) & 0x3FFF) - moved) & 0x3FFF) << 5;
-			u32& ret = *GetBuffer()->GetOffsetAddress<u32 *>(returnOffset);
-			verify((ret & 0xFC000000) == 0x14000000);
-			ret = (ret & 0xFC000000) | ((ret + moved) & 0x03FFFFFF);
-		}
+		// The body starts after the tbnz
+		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr), CYCLES_REG.GetCode());
+		scheduler.run(prologue + 1, end);
 	}
 
 	void canonStart(const shil_opcode *op)
@@ -1563,8 +1578,10 @@ public:
 		//
 		// void arm64_no_update()
 		//
+		LoadCycles();
 		Bind(&no_update);				// next_pc _MUST_ be on w29
 
+		SaveCycles();
 		Ldr(w0, MemOperand(x28, offsetof(Sh4Context, CpuRunning)));
 		Cbz(w0, &end_mainloop);
 		if (!mmu_enabled())
@@ -1605,12 +1622,20 @@ public:
 		//
 		// int arm64_intc_sched(u32 pc, u32 cycle_counter)
 		//
-		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter
+		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter if mmu
 
 		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
 		// Add timeslice to cycle counter
-		Add(w1, w1, SH4_TIMESLICE);
-		Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (mmu_enabled())
+		{
+			Add(w1, w1, SH4_TIMESLICE);
+			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		}
+		else
+		{
+			Add(CYCLES_REG, CYCLES_REG, SH4_TIMESLICE);
+			SaveCycles();
+		}
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
 		Cbz(w0, &end_mainloop);
 		Mov(x29, lr);				// Save link register in case we return
@@ -1620,7 +1645,8 @@ public:
 			GenCallRuntime(idle_updateSystem);
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		if (mmu_enabled())
+			Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Ret();
 
 		Bind(&do_interrupts);
@@ -1827,6 +1853,42 @@ public:
 		if (!addrspace::fullSpace)
 			return;
 		static_assert(STUB_GREGS == STUB_FREGS);
+		for (int a = 0; a <= STUB_GREGS; a++)
+		{
+			const Register addr(a == 0 ? 0 : FIRST_GREG + a - 1, 32);
+			for (int size = 0; size < 3; size++)
+				for (int v = 0; v <= STUB_GREGS; v++)
+				{
+					const Register value(v == STUB_GREGS ? 1 : FIRST_GREG + v, 32);
+					trackedStub[size][a][v] = GetCursorAddress<DynaCode *>();
+					if (a != 0)
+						Mov(w0, addr);
+					if (size == 0)
+					{
+						Uxtb(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u8>);
+					}
+					else if (size == 1)
+					{
+						Uxth(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u16>);
+					}
+					else
+					{
+						if (v != STUB_GREGS)
+							Mov(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u32>);
+					}
+				}
+			for (int v = 0; v < STUB_FREGS; v++)
+			{
+				trackedStubF[a][v] = GetCursorAddress<DynaCode *>();
+				if (a != 0)
+					Mov(w0, addr);
+				Fmov(w1, VRegister(FIRST_FREG + v, 32));
+				GenBranchRuntime(bm_TrackedWrite<u32>);
+			}
+		}
 		for (int access = 0; access < DA_Count; access++)
 			for (int a = 0; a <= STUB_GREGS; a++)
 				for (int v = 0; v < STUB_GREGS; v++)
@@ -1895,6 +1957,7 @@ private:
 	template <typename R, typename... P>
 	void GenCallRuntime(R (*function)(P...))
 	{
+		SaveCycles();
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
@@ -1908,6 +1971,7 @@ private:
 			BindToOffset(&function_label, offset);
 			Bl(&function_label);
 		}
+		LoadCycles();
 	}
 
 	void GenCall(DynaCode *function)
@@ -1923,6 +1987,19 @@ private:
    template <typename R, typename... P>
 	void GenBranchRuntime(R (*target)(P...), Condition cond = al)
 	{
+		if (!mmu_enabled())
+		{
+			// Can't be a simple branch since the cycle counter must be reloaded
+			Label skip;
+			if (cond != al)
+				B(&skip, InvertCondition(cond));
+			Str(x30, MemOperand(sp, FRAME_LR));
+			GenCallRuntime(target);
+			Ldr(x30, MemOperand(sp, FRAME_LR));
+			Ret();
+			Bind(&skip);
+			return;
+		}
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(target) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
 		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
@@ -2606,8 +2683,8 @@ private:
 	std::vector<const VRegister*> call_fregs;
 	Arm64RegAlloc regalloc;
 	RuntimeBlockInfo* block = NULL;
-	const int read_memory_rewrite_size = 5;	// ubfx, add, ldr for fast access. calling a handler can use more than 3 depending on offset
-	const int write_memory_rewrite_size = 5; // ubfx, add, str
+	const int read_memory_rewrite_size = 7;	// ubfx, add, ldr for fast access. calling a handler can use more than 3 depending on offset
+	const int write_memory_rewrite_size = 7; // ubfx, add, str
 	Sh4Context& sh4ctx;
 	Sh4CodeBuffer& codeBuffer;
 };
@@ -2793,6 +2870,56 @@ public:
 		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);
 		jitWriteProtect(*codeBuffer, true);
 
+		return true;
+	}
+
+	bool rewriteTrackedWrite(host_context_t &context) override
+	{
+		if (codeBuffer == nullptr || mmu_enabled() || !addrspace::fullSpace)
+			return false;
+		u32 *code_ptr = (u32 *)CC_RX2RW(context.pc);
+		if ((u8 *)code_ptr < (u8 *)codeBuffer->getBase()
+				|| (u8 *)code_ptr >= (u8 *)codeBuffer->getBase() + codeBuffer->getSize())
+			return false;
+		const u32 op = *code_ptr;
+		// str rV, [x27, wA, uxtw]	or for a known address
+		// str rV, [x27, x0]
+		const int addrReg = (op >> 16) & 31;
+		if ((op & 0xFFE0) != 0x4B60 && ((op & 0xFFE0) != 0x6B60 || addrReg != 0))
+			return false;
+		const int addr = addrReg == 0 ? 0 : addrReg - FIRST_GREG + 1;
+		if (addr < 0 || addr > STUB_GREGS)
+			return false;
+		const int rt = op & 31;
+		int value = rt == 1 ? STUB_GREGS : rt - FIRST_GREG;
+		DynaCode *stub;
+		if ((op & 0xFFE00000) == 0xBC200000)
+		{
+			value = rt - FIRST_FREG;
+			if (value < 0 || value >= STUB_FREGS)
+				return false;
+			stub = trackedStubF[addr][value];
+		}
+		else
+		{
+			if (value < 0 || value > STUB_GREGS)
+				return false;
+			switch (op & 0xFFE00000)
+			{
+			case 0x38200000: stub = trackedStub[0][addr][value]; break;
+			case 0x78200000: stub = trackedStub[1][addr][value]; break;
+			case 0xB8200000: stub = trackedStub[2][addr][value]; break;
+			default: return false;
+			}
+		}
+		jitWriteProtect(*codeBuffer, false);
+		{
+			Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+			assembler.GenCall(stub);
+			assembler.Finalize(true);
+		}
+		jitWriteProtect(*codeBuffer, true);
+		context.pc = (uintptr_t)CC_RW2RX(code_ptr);
 		return true;
 	}
 

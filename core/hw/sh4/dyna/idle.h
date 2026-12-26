@@ -5,5 +5,5 @@
 // something to change, also moves the guest time to the next scheduled event in one step.
 // Returns != 0 when the context (pc included) must be reloaded.
 int DYNACALL idle_updateSystem();
-// Must be called when the block map is emptied
+// Must be called when blocks are discarded
 void idle_reset();
