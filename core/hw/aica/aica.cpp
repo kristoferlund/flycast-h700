@@ -2,6 +2,7 @@
 #include "aica_if.h"
 #include "aica_mem.h"
 #include "sgc_if.h"
+#include "dsp.h"
 #include "hw/holly/holly_intc.h"
 #include "hw/holly/sb.h"
 #include "hw/sh4/sh4_sched.h"
@@ -113,6 +114,7 @@ static void AicaInternalDMA()
 	if (!CommonData->DEXE)
 		return;
 
+	dsp::sync();
 	// Start dma
 	DEBUG_LOG(AICA, "AICA internal DMA: DGATE %d DDIR %d DLG %x", CommonData->DGATE, CommonData->DDIR, CommonData->DLG);
 	if (CommonData->DGATE)

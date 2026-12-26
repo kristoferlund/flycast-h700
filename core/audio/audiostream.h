@@ -63,6 +63,8 @@ private:
 void InitAudio();
 void TermAudio();
 void WriteSample(s16 right, s16 left);
+// count stereo samples, left first
+void WriteSamples(const s16 *samples, u32 count);
 
 void StartAudioRecording(bool eight_khz);
 u32 RecordAudio(void *buffer, u32 samples);

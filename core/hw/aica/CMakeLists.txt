@@ -6,6 +6,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         aica_mem.cpp
         aica_mem.h
         dsp.cpp
+        dsp_thread.cpp
         dsp.h
         dsp_arm32.cpp
         dsp_arm64.cpp

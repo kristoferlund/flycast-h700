@@ -176,6 +176,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
 #endif
    },
    {
+      CORE_OPTION_NAME "_threaded_dsp",
+      "Threaded DSP",
+      NULL,
+      "Run the audio DSP on a separate thread. The sound is unchanged but the emulation thread has less work to do.",
+      NULL,
+      "system",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "enabled",
+   },
+   {
       CORE_OPTION_NAME "_allow_service_buttons",
       "Allow Arcade Service Buttons",
       NULL,

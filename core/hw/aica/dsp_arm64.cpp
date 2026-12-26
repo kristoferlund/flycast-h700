@@ -54,7 +54,7 @@ static void JITWriteProtect(bool enable)
 class DSPAssembler : public MacroAssembler
 {
 public:
-	DSPAssembler(u8 *code_buffer, size_t size) : MacroAssembler(code_buffer, size), aica_ram_lit(NULL) {}
+	DSPAssembler(u8 *code_buffer, size_t size) : MacroAssembler(code_buffer, size) {}
 
 	void Compile(DSPState *DSP)
 	{
@@ -79,7 +79,13 @@ public:
 		const Register& SHIFTED = w24;	// 24 bits
 		const Register& ADRS_REG = w22;	// 13 bits unsigned - saved
 		const Register& MDEC_CT = w23;	// saved
+		// No function is called from the generated code so the scratch registers can hold constants
+		const Register& SHIFT_MAX = w12;
+		const Register& SHIFT_MIN = w13;
 
+		Mov(SHIFT_MAX, 0x7FFFFF);
+		Mov(SHIFT_MIN, -0x800000);
+		Mov(ARAM_BASE, (uintptr_t)&aica_ram[0]);
 		Mov(ACC, 0);
 		Mov(B, 0);
 		Mov(FRC_REG, 0);
@@ -92,6 +98,8 @@ public:
 			u32 *mpro = &DSPData->MPRO[step * 4];
 			Instruction op;
 			DecodeInst(mpro, &op);
+			// The output of the adder is only visible to the next step
+			const bool accUsed = usesACC(step + 1);
 			const u32 COEF = step;
 
 			if (op.XSEL || op.YRL || (op.ADRL && op.SHIFT != 3))
@@ -126,7 +134,7 @@ public:
 
 			// Operand sel
 			// B
-			if (!op.ZERO)
+			if (accUsed && !op.ZERO)
 			{
 				if (op.BSEL)
 					//B = ACC;
@@ -151,7 +159,7 @@ public:
 			if (op.XSEL)
 				//X = INPUTS;
 				X_alias = &INPUTS;
-			else
+			else if (accUsed)
 			{
 				//X = DSP->TEMP[(TRA + DSP->MDEC_CT) & 0x7F];
 				if (!op.ZERO && !op.BSEL && !op.NEGB)
@@ -168,7 +176,9 @@ public:
 			}
 
 			// Y
-			if (op.YSEL == 0)
+			if (!accUsed)
+				;
+			else if (op.YSEL == 0)
 			{
 				//Y = FRC_REG;
 				Mov(Y, FRC_REG);
@@ -197,26 +207,20 @@ public:
 				if (op.SHIFT == 0)
 				{
 					// SHIFTED = clamp(ACC, -0x800000, 0x7FFFFF)
-					Mov(w0, 0x800000);
-					Neg(w1, w0);
-					Cmp(ACC, w1);
-					Csel(SHIFTED, w1, ACC, lt);
-					Sub(w0, w0, 1);
-					Cmp(SHIFTED, w0);
-					Csel(SHIFTED, w0, SHIFTED, gt);
+					Cmp(ACC, SHIFT_MIN);
+					Csel(SHIFTED, SHIFT_MIN, ACC, lt);
+					Cmp(SHIFTED, SHIFT_MAX);
+					Csel(SHIFTED, SHIFT_MAX, SHIFTED, gt);
 				}
 				else if (op.SHIFT == 1)
 				{
 					//SHIFTED = ACC << 1;	// x2 scale
 					Lsl(SHIFTED, ACC, 1);
 					// SHIFTED = clamp(SHIFTED, -0x800000, 0x7FFFFF)
-					Mov(w0, 0x800000);
-					Neg(w1, w0);
-					Cmp(SHIFTED, w1);
-					Csel(SHIFTED, w1, SHIFTED, lt);
-					Sub(w0, w0, 1);
-					Cmp(SHIFTED, w0);
-					Csel(SHIFTED, w0, SHIFTED, gt);
+					Cmp(SHIFTED, SHIFT_MIN);
+					Csel(SHIFTED, SHIFT_MIN, SHIFTED, lt);
+					Cmp(SHIFTED, SHIFT_MAX);
+					Csel(SHIFTED, SHIFT_MAX, SHIFTED, gt);
 				}
 				else if (op.SHIFT == 2)
 				{
@@ -232,16 +236,15 @@ public:
 
 			// ACCUM
 			//ACC = (((s64)X * (s64)Y) >> 12) + B;
-			const Register& X64 = XRegister(X_alias->GetCode());
-			const Register& Y64 = XRegister(Y.GetCode());
-			Sxtw(X64, *X_alias);
-			Sxtw(Y64, Y);
-			Mul(x0, X64, Y64);
-			Asr(x0, x0, 12);
-			if (op.ZERO)
-				Mov(ACC, w0);
-			else
-				Add(ACC, w0, B);
+			if (accUsed)
+			{
+				Smull(x0, *X_alias, Y);
+				Asr(x0, x0, 12);
+				if (op.ZERO)
+					Mov(ACC, w0);
+				else
+					Add(ACC, w0, B);
+			}
 
 			if (op.TWT)
 			{
@@ -271,24 +274,16 @@ public:
 				{
 					//MEMVAL[(step + 2) & 3] = UNPACK(*(u16 *)&aica_ram[ADDR & ARAM_MASK]);
 					CalculateADDR(ADDR, op, ADRS_REG, MDEC_CT);
-					Ldr(x1, GetAicaRam());
-					MemOperand aram_op(x1, XRegister(ADDR.GetCode()));
-					Ldrh(w0, aram_op);
-					GenCallRuntime(UNPACK);
-					Mov(w2, w0);
+					Ldrh(w0, MemOperand(ARAM_BASE, XRegister(ADDR.GetCode())));
+					GenUnpack(w2, w0);
 					Str(w2, dsp_operand(DSP->MEMVAL, (step + 2) & 3));
 				}
 				if (op.MWT)
 				{
 					// *(u16 *)&aica_ram[ADDR & ARAM_MASK] = PACK(SHIFTED);
-					Mov(w0, SHIFTED);
-					GenCallRuntime(PACK);
-					Mov(w2, w0);
-
+					GenPack(w2, SHIFTED);
 					CalculateADDR(ADDR, op, ADRS_REG, MDEC_CT);
-					Ldr(x1, GetAicaRam());
-					MemOperand aram_op(x1, XRegister(ADDR.GetCode()));
-					Strh(w2, aram_op);
+					Strh(w2, MemOperand(ARAM_BASE, XRegister(ADDR.GetCode())));
 				}
 			}
 
@@ -363,22 +358,55 @@ private:
 		return MemOperand(x27, x0);
 	}
 
-	template <typename R, typename... P>
-	void GenCallRuntime(R (*function)(P...))
+	// True if this step uses the output of the adder (ACC) of the previous step
+	static bool usesACC(int step)
 	{
-		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - GetBuffer()->GetStartAddress<uintptr_t>() - rx_offset;
-		verify((offset & 3) == 0);
-		if (offset >= -128 * 1024 * 1024 && offset <= 128 * 1024 * 1024)
-		{
-			Label function_label;
-			BindToOffset(&function_label, offset);
-			Bl(&function_label);
-		}
-		else
-		{
-			Mov(x4, reinterpret_cast<uintptr_t>(function));
-			Blr(x4);
-		}
+		if (step >= 128)
+			// ACC is cleared at the start of each sample
+			return false;
+		Instruction op;
+		DecodeInst(&DSPData->MPRO[step * 4], &op);
+		return (!op.ZERO && op.BSEL)
+				|| op.TWT || op.FRCL || op.MWT || (op.ADRL && op.SHIFT == 3) || op.EWT;
+	}
+
+	// out = PACK(in). Uses w0, w1
+	void GenPack(const Register& out, const Register& in)
+	{
+		// exponent = min(number of redundant sign bits, 12)
+		Eor(w0, in, Operand(in, LSL, 1));
+		Lsl(w0, w0, 8);
+		Clz(w0, w0);
+		Mov(w1, 12);
+		Cmp(w0, w1);
+		Csel(w0, w1, w0, hi);
+		// mantissa: the shift is 11 at most
+		Cmp(w0, 11);
+		Cset(w1, hi);
+		Sub(w1, w0, w1);
+		Lsl(out, in, w1);
+		Ubfx(out, out, 11, 11);
+		Bfi(out, w0, 11, 4);
+		// sign
+		Ubfx(w1, in, 23, 1);
+		Bfi(out, w1, 15, 1);
+	}
+
+	// out = UNPACK(in). in is zero-extended. Uses w1, w3
+	void GenUnpack(const Register& out, const Register& in)
+	{
+		Sbfx(out, in, 15, 1);		// sign in all bits
+		Ubfx(w1, in, 11, 4);		// exponent
+		Lsl(out, out, 22);			// sign in bits 31:22
+		Bfi(out, in, 11, 11);		// mantissa
+		// reverse bit 22 for normals
+		Cmp(w1, 11);
+		Cset(w3, ls);
+		Eor(out, out, Operand(w3, LSL, 22));
+		// cap exponent to 11 for denormals
+		Mov(w3, 11);
+		Csel(w1, w3, w1, hi);
+		Asr(out, out, w1);
 	}
 
 	void CalculateADDR(const Register& ADDR, const Instruction& op, const Register& ADRS_REG, const Register& MDEC_CT)
@@ -420,15 +448,8 @@ private:
 			die("Unsupported ARAM_SIZE");
 	}
 
-	Literal<u8*> *GetAicaRam()
-	{
-		if (aica_ram_lit == NULL)
-			aica_ram_lit = new Literal<u8*>(&aica_ram[0], GetLiteralPool(), RawLiteral::kDeletedOnPoolDestruction);
-		return aica_ram_lit;
-	}
-
 	DSPState *DSP;
-	Literal<u8*> *aica_ram_lit;
+	const Register& ARAM_BASE = x14;
 };
 
 void recompile()

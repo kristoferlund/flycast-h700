@@ -61,6 +61,12 @@ void WriteSample(s16 r, s16 l)
 	}
 }
 
+void WriteSamples(const s16 *samples, u32 count)
+{
+	for (; count != 0; count--, samples += 2)
+		WriteSample(samples[1], samples[0]);
+}
+
 void InitAudio()
 {
 	registerForEvents();
