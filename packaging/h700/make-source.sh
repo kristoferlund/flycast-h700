@@ -9,7 +9,7 @@ name="flycast-h700-${commit:0:12}"
 time="$(git show -s --format=%ct HEAD)"
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "commit the changes first" >&2; exit 1; }
 # Not used by the libretro core with OpenGL ES on Linux
-skip=" core/deps/gamesdk core/deps/SDL core/deps/breakpad core/deps/oboe core/deps/Spout core/deps/Syphon core/deps/discord-rpc core/deps/freetype core/deps/googletest core/deps/libadrenotools core/deps/tinygettext "
+skip=" core/deps/gamesdk core/deps/SDL core/deps/breakpad core/deps/oboe core/deps/Spout core/deps/Syphon core/deps/discord-rpc core/deps/freetype core/deps/googletest core/deps/libadrenotools "
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/$name"
 git archive HEAD | tar -x -C "$tmp/$name"
