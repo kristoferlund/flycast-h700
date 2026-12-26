@@ -27,6 +27,7 @@
 #include "hw/gdrom/gdrom_if.h"
 #include "cfg/option.h"
 #include "serialize.h"
+#include "log/BitSet.h"
 
 #include <algorithm>
 #include <cmath>
@@ -416,6 +417,8 @@ enum PCMSType
 struct ChannelEx
 {
 	static ChannelEx Chans[64];
+	// One bit per enabled channel, so that the others don't have to be looked at
+	static u64 enabledMask;
 
 	ChannelCommonData* ccd;
 
@@ -465,7 +468,6 @@ struct ChannelEx
 		SampleType* DSPOut;
 	} VolMix;
 	
-	void (ChannelEx::*StepAEG)();
 	void (ChannelEx::*StepFEG)();
 	void (ChannelEx::*StepStream)();
 	void (ChannelEx::*StepStreamInitial)();
@@ -563,7 +565,6 @@ struct ChannelEx
 
 	static void (ChannelEx::*STREAM_STEP_LUT[5][2][2])();
 	static void (ChannelEx::*STREAM_INITAL_STEP_LUT[5])();
-	static void (ChannelEx::*AEG_STEP_LUT[4])();
 	static void (ChannelEx::*FEG_STEP_LUT[4])();
 
 	template<PCMSType PCMS, bool Last>
@@ -594,7 +595,7 @@ struct ChannelEx
 
 	void disable()
 	{
-		enabled = false;
+		setEnabled(false);
 		SetAegState(EG_Release);
 		AEG.SetValue(0x3FF);
 		CA = 0;
@@ -602,7 +603,17 @@ struct ChannelEx
 
 	void enable()
 	{
-		enabled = true;
+		setEnabled(true);
+	}
+
+	void setEnabled(bool enabled)
+	{
+		this->enabled = enabled;
+		const u64 bit = 1ull << ChannelNumber;
+		if (enabled)
+			enabledMask |= bit;
+		else
+			enabledMask &= ~bit;
 	}
 
 	SampleType InterpolateSample()
@@ -642,13 +653,9 @@ struct ChannelEx
 		return sample;
 	}
 
-	bool Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
+	// The channel must be enabled
+	void Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
 	{
-		if (!enabled) {
-			oLeft = oRight = oDsp = 0;
-			return false;
-		}
-
 		SampleType sample = InterpolateSample() << 4;
 		sample = lowPassFilter(sample);
 
@@ -689,24 +696,38 @@ struct ChannelEx
 		clip_verify((s64)sample * oRight >= 0);
 		clip_verify((s64)sample * oDsp >= 0);
 
-		(this->*StepAEG)();
+		switch (AEG.state)
+		{
+		case EG_Attack:
+			AegStep<EG_Attack>();
+			break;
+		case EG_Decay1:
+			AegStep<EG_Decay1>();
+			break;
+		case EG_Decay2:
+			AegStep<EG_Decay2>();
+			break;
+		case EG_Release:
+			AegStep<EG_Release>();
+			break;
+		}
 		if (enabled)
 		{
-			(this->*StepFEG)();
+			if (FEG.active)
+				(this->*StepFEG)();
 			(this->*StepStream)();
 			lfo.Step();
 		}
-		return true;
 	}
 
-	void Step(SampleType& mixl, SampleType& mixr)
+	void Step(SampleType& mixl, SampleType& mixr, bool dspEnabled)
 	{
 		SampleType oLeft, oRight, oDsp;
 
 		Step(oLeft, oRight, oDsp);
 
 		*VolMix.DSPOut += oDsp;
-		if (oLeft + oRight == 0 && !config::DSPEnabled)
+		if (oLeft + oRight == 0 && !dspEnabled)
 			oLeft = oRight = oDsp >> 4;
 
 		mixl += oLeft;
@@ -715,13 +736,14 @@ struct ChannelEx
 
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
-		for (ChannelEx& channel : Chans)
-			channel.Step(mixl, mixr);
+		const bool dspEnabled = config::DSPEnabled;
+		// A channel can only disable itself while stepping
+		for (u64 mask = enabledMask; mask != 0; mask &= mask - 1)
+			Chans[Common::LeastSignificantSetBit(mask)].Step(mixl, mixr, dspEnabled);
 	}
 
 	void SetAegState(EGState newstate)
 	{
-		StepAEG = AEG_STEP_LUT[newstate];
 		AEG.state = newstate;
 		if (newstate == EG_Release)
 			ccd->KYONB = 0;
@@ -1033,7 +1055,6 @@ struct ChannelEx
 
 void (ChannelEx::*ChannelEx::STREAM_STEP_LUT[5][2][2])();
 void (ChannelEx::*ChannelEx::STREAM_INITAL_STEP_LUT[5])();
-void (ChannelEx::*ChannelEx::AEG_STEP_LUT[4])();
 void (ChannelEx::*ChannelEx::FEG_STEP_LUT[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
@@ -1414,11 +1435,6 @@ static void staticinitialise()
 	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>;
 	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::StepDecodeSampleInitial<NOISE>;
 
-	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::AegStep<EG_Attack>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::AegStep<EG_Decay1>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::AegStep<EG_Decay2>;
-	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::AegStep<EG_Release>;
-
 	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::FegStep<EG_Attack>;
 	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::FegStep<EG_Decay1>;
 	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::FegStep<EG_Decay2>;
@@ -1462,6 +1478,7 @@ static void staticinitialise()
 static OnLoad staticInit(staticinitialise);
 
 ChannelEx ChannelEx::Chans[64];
+u64 ChannelEx::enabledMask;
 
 #define Chans ChannelEx::Chans
 
@@ -1715,6 +1732,7 @@ void deserialize(Deserializer& deser)
 		deser >> channel.lfo.state;
 		channel.UpdateLFO(true);
 		deser >> channel.enabled;
+		channel.setEnabled(channel.enabled);
 		channel.quiet = false;
 	}
 	beep.deserialize(deser);
