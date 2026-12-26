@@ -1083,19 +1083,66 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
 }
 
+static void uploadVertices()
+{
+	const std::vector<Vertex>& verts = gl.rendContext->verts;
+	gl.compactVertices = false;
+	if (gl.gl_major >= 3 && !settings.platform.isNaomi2())
+	{
+		constexpr size_t Size = MainVertexArray::CompactVertexSize;
+		u8 *dst = (u8 *)gl.vbo.geometry->map(verts.size() * Size);
+		if (dst != nullptr)
+		{
+			for (const Vertex& vtx : verts)
+			{
+				memcpy(dst, &vtx, Size);
+				dst += Size;
+			}
+			gl.compactVertices = gl.vbo.geometry->unmap();
+		}
+	}
+	if (!gl.compactVertices)
+		gl.vbo.geometry->update(&verts[0], verts.size() * sizeof(Vertex));
+	glCheck();
+}
+
 static void upload_vertex_indices()
 {
+	const std::vector<u32>& idx = gl.rendContext->idx;
+	if (gl.gl_major >= 3 && !idx.empty())
+	{
+		// Use 16-bit indices if possible. The primitive restart index is still all ones.
+		const bool shortIndex = gl.prim_restart_fixed_supported && gl.rendContext->verts.size() < 0xffff;
+		gl.index_type = shortIndex ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+		void *dst = gl.vbo.idxs->map(idx.size() * gl.get_index_size());
+		if (dst != nullptr)
+		{
+			if (shortIndex)
+			{
+				u16 *p = (u16 *)dst;
+				for (u32 i : idx)
+					*p++ = (u16)i;
+			}
+			else {
+				memcpy(dst, idx.data(), idx.size() * sizeof(u32));
+			}
+			if (gl.vbo.idxs->unmap()) {
+				glCheck();
+				return;
+			}
+		}
+	}
 	if (gl.index_type == GL_UNSIGNED_SHORT)
 	{
 		static std::vector<u16> short_idx;
 		short_idx.clear();
-		short_idx.reserve(gl.rendContext->idx.size());
-		for (u32 i : gl.rendContext->idx)
+		short_idx.reserve(idx.size());
+		for (u32 i : idx)
 			short_idx.push_back(i);
 		gl.vbo.idxs->update(short_idx.data(), short_idx.size() * sizeof(u16));
 	}
 	else
-		gl.vbo.idxs->update(gl.rendContext->idx.data(), gl.rendContext->idx.size() * sizeof(decltype(*gl.rendContext->idx.data())));
+		gl.vbo.idxs->update(idx.data(), idx.size() * sizeof(u32));
 	glCheck();
 }
 
@@ -1240,13 +1287,13 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		glClear(GL_COLOR_BUFFER_BIT);
 	//move vertex to gpu
 	//Main VBO
-	gl.vbo.geometry->update(&gl.rendContext->verts[0], gl.rendContext->verts.size() * sizeof(decltype(gl.rendContext->verts[0])));
+	uploadVertices();
 
 	upload_vertex_indices();
 
 	//Modvol VBO
 	if (!gl.rendContext->modtrig.empty())
-		gl.vbo.modvols->update(&gl.rendContext->modtrig[0], gl.rendContext->modtrig.size() * sizeof(decltype(gl.rendContext->modtrig[0])));
+		gl.vbo.modvols->replace(&gl.rendContext->modtrig[0], gl.rendContext->modtrig.size() * sizeof(ModTriangle), gl.gl_major >= 3);
 
 	Rect scissor = gl.matrices.getBaseScissor();
 	ShaderUniforms.base_clipping.x = scissor.origin.x;

@@ -154,6 +154,48 @@ public:
 		}
 	}
 
+	// Get some write-only memory to replace the whole content of the buffer. unmap() must be called when done.
+	// Never waits for the GPU to be done with the previous content, unlike updating a part of the buffer.
+	// Returns null if not supported.
+	void *map(GLsizeiptr size)
+	{
+#ifndef GLES2
+		bind();
+		if (size > this->size)
+		{
+			this->size = size + size / 2;
+			glBufferData(type, this->size, nullptr, usage);
+		}
+		return glMapBufferRange(type, 0, this->size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+#else
+		return nullptr;
+#endif
+	}
+
+	// Replace the whole content of the buffer without waiting for the GPU if possible
+	void replace(const void *data, GLsizeiptr size, bool canMap)
+	{
+		void *dst = canMap ? map(size) : nullptr;
+		if (dst != nullptr)
+		{
+			memcpy(dst, data, size);
+			if (unmap())
+				return;
+		}
+		update(data, size);
+	}
+
+	// Returns false if the content has been lost and must be sent again
+	bool unmap()
+	{
+#ifndef GLES2
+		bind();
+		return glUnmapBuffer(type) == GL_TRUE;
+#else
+		return false;
+#endif
+	}
+
 private:
 	GLenum type;
 	GLenum usage;
@@ -212,6 +254,23 @@ private:
 
 class MainVertexArray final : public GlVertexArray
 {
+public:
+	// Only the first members of Vertex are needed when not rendering for Naomi 2 (no normals)
+	static constexpr size_t CompactVertexSize = offsetof(Vertex, col1);
+
+	void bind(GlBuffer *buffer, GlBuffer *indexBuffer, bool compact)
+	{
+		if (compact != this->compact)
+		{
+			term();
+			this->compact = compact;
+		}
+		GlVertexArray::bind(buffer, indexBuffer);
+	}
+
+private:
+	bool compact = false;
+
 protected:
 	void defineVtxAttribs() override;
 };
@@ -302,6 +361,7 @@ struct gl_ctx
 	bool is_gles;
 	GLuint single_channel_format;
 	GLenum index_type;
+	bool compactVertices;	// the current vertex buffer contains compact vertices
 	bool GL_OES_packed_depth_stencil_supported;
 	bool GL_OES_depth24_supported;
 	bool highp_float_supported;

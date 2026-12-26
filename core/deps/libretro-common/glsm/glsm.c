@@ -2395,7 +2395,9 @@ GLboolean rglUnmapBuffer( 	GLenum target)
    log_cb(RETRO_LOG_INFO, "glUnmapBuffer.\n");
 #endif
 #if defined(HAVE_OPENGLES)
-#ifdef glUnmapBufferOES
+#ifdef HAVE_OPENGLES3
+   return glUnmapBuffer(target);
+#elif defined(glUnmapBufferOES)
    return glUnmapBufferOES(target);
 #else
    return false;

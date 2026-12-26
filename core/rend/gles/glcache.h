@@ -1,6 +1,6 @@
 #pragma once
 #include "wsi/gl_context.h"
-#include <map>
+#include <unordered_map>
 
 #define TEXTURE_ID_CACHE_SIZE 32
 
@@ -13,6 +13,7 @@ public:
 			if (texture != _texture) {
 				glBindTexture(target, texture);
 				_texture = texture;
+				_cur_params = nullptr;
 			}
 		}
 		else
@@ -48,6 +49,7 @@ public:
 		for (int i = 0; i < n; i++)
 		{
 			_texture_params.erase(textures[i]);
+			_cur_params = nullptr;
 			if (textures[i] == _texture)
 				_texture = 0;
 		}
@@ -126,7 +128,9 @@ public:
 	{
 		if (target == GL_TEXTURE_2D && !_disable_cache)
 		{
-			TextureParameters &cur_params = _texture_params[_texture];
+			if (_cur_params == nullptr)
+				_cur_params = &_texture_params[_texture];
+			TextureParameters &cur_params = *_cur_params;
 			switch (pname) {
 			case GL_TEXTURE_MIN_FILTER:
 				if (cur_params._min_filter == (GLenum)param)
@@ -173,6 +177,7 @@ public:
 	void Reset() {
 		_texture = 0xFFFFFFFFu;
 		_texture_params.clear();
+		_cur_params = nullptr;
 		_src_blend_factor = 0xFFFFFFFFu;
 		_dst_blend_factor = 0xFFFFFFFFu;
 		_clear_r = -1.f;
@@ -317,7 +322,8 @@ private:
 	} _scissor;
 	GLuint _texture_ids[TEXTURE_ID_CACHE_SIZE];
 	GLsizei _texture_cache_size = 0;
-	std::map<GLuint, TextureParameters> _texture_params;
+	std::unordered_map<GLuint, TextureParameters> _texture_params;
+	TextureParameters *_cur_params = nullptr;	// parameters of the bound texture if known
 	bool _disable_cache;
 };
 
