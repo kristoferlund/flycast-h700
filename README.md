@@ -1,3 +1,40 @@
+> [!NOTE]
+> **This is a fork of [Flycast](https://github.com/flyinghead/flycast), made faster for Allwinner H700 handhelds** (Anbernic RG35XX and
+> RG40XX families: four Cortex-A53 cores at 1.4 GHz and a Mali-G31). The work is in the `h700` branch and is based on upstream commit `b515623`.
+> It is not an official Flycast build: please report problems with it here, not to the Flycast project.
+
+## What this fork changes
+
+Speed on an Anbernic RG40XX V in Sonic Adventure, where 100% is the speed of a real Dreamcast:
+
+| Scene | Flycast | This fork |
+|---|---|---|
+| Station Square at night, the heaviest scene found | 59% | **about 130%** |
+| Second scene | 97% | **289%** |
+
+There is no frame skipping, lower resolution or changed clock speed. In a 3,000-frame comparison with threaded rendering off, picture and
+sound were the same as upstream at every checkpoint. Sonic Adventure is the only game tested so far.
+
+| Change | Helps on |
+|---|---|
+| **Faster recompiled code:** direct memory access with one instruction, inline vector operations, shorter block entries and exits, cycle counter in a register | 64-bit ARM |
+| **Instruction scheduling** for processors that run instructions in order | 64-bit ARM, mostly Cortex-A53, A55 and A35 |
+| **Idle loops skipped** up to the next event, with exact timing | 64-bit ARM |
+| **Full 4 GB address space mapped**, and fewer checks for code that changes itself | 64-bit ARM Linux, not Android |
+| **Faster sound:** cheaper code for the DSP and the ARM7 | 64-bit ARM |
+| **More threads:** the sound DSP and the display list parser run on other cores | Any processor with several cores; the parser needs the OpenGL renderer |
+| **Less work for the graphics driver:** smaller vertices and indices, no waiting for the GPU when buffers are updated | OpenGL 3 and OpenGL ES 3, found on the Mali-G31 with Panfrost |
+| **Fewer draw calls:** translucent triangles with the same state are drawn together when the picture can't change | Any device, with per-triangle sorting |
+| **Cheaper scheduler and sound mixer** | Any device |
+| **Reliability:** fixes for hangs and crashes when a game stops, and memory cards saved at once | Any device |
+
+Nothing checks for an H700, so other devices use the same optimizations where the table says so. The speed has only been measured on the
+H700, and the other platforms of Flycast have not been built or tested with these changes.
+
+Measurements, settings for frontends and test tools: [tools/h700/README.md](tools/h700/README.md).
+
+---
+
 # Flycast
 
 [![Android CI](https://github.com/flyinghead/flycast/actions/workflows/android.yml/badge.svg)](https://github.com/flyinghead/flycast/actions/workflows/android.yml)
