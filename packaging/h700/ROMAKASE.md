@@ -1,7 +1,7 @@
 # Dreamcast in Romakase
 
 The branch [`dreamcast`](https://github.com/kristoferlund/romakase/tree/dreamcast) of `kristoferlund/romakase` adds the Dreamcast to the PC
-and H700 images, in one commit on top of `main`: [see the changes](https://github.com/bjarneo/romakase/compare/main...kristoferlund:romakase:dreamcast).
+and H700 images: [see the changes](https://github.com/bjarneo/romakase/compare/main...kristoferlund:romakase:dreamcast).
 
 ## Add it
 
@@ -18,7 +18,7 @@ and H700 images, in one commit on top of `main`: [see the changes](https://githu
 
 Games go in `roms/dreamcast/` as `.chd` or `.cdi`, or as `.gdi` in a folder of their own. A BIOS is optional.
 
-## What the commit contains
+## What the branch contains
 
 - `packages/libretro-flycast-fork/PKGBUILD`: installs the core for x86_64 or aarch64. This is the only new package.
 - `config/`, `scripts/build-h700.sh`, `config.cpp`: one entry each for the system and the package.

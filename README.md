@@ -9,8 +9,8 @@ Speed on an Anbernic RG40XX V in Sonic Adventure, where 100% is the speed of a r
 
 | Scene | Flycast | This fork |
 |---|---|---|
-| Station Square at night, the heaviest scene found | 59% | **about 130%** |
-| Second scene | 97% | **289%** |
+| Station Square at night, the heaviest scene found | 59% | **133%** |
+| Second scene | 98% | **267%** |
 
 There is no frame skipping, lower resolution or changed clock speed. In a 3,000-frame comparison with threaded rendering off, picture and
 sound were the same as upstream at every checkpoint. Sonic Adventure is the only game tested so far.

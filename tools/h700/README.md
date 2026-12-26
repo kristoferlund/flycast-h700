@@ -10,8 +10,8 @@ Anbernic RG40XX V, Sonic Adventure (USA), 640x480, per-triangle sorting, DSP on.
 
 | Scene | Flycast b515623 | this branch |
 |---|---|---|
-| Station Square at night, the heaviest scene found | 59% | 129–132% |
-| Second scene | 97% | 289% |
+| Station Square at night, the heaviest scene found | 59% | 133% |
+| Second scene | 98% | 267% |
 | 82 s from power on, with Vblank Pacing | – | 168% on average |
 
 Only this game was tested on the device. In the 82 s run, 4 seconds are below 100% while the console starts, and 1 when the game
