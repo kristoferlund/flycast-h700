@@ -101,6 +101,9 @@ public:
 	// Rewrite the memory access at host PC address 'faultAddress'. This fast memory access failed and should be rewritten
 	// to use mem access handlers.
 	virtual bool rewrite(host_context_t& context, void *faultAddress) = 0;
+	// Called when an instruction writes data to a tracked page. See RuntimeBlockInfo::Track()
+	// Returns false if it can't be rewritten to use bm_TrackedWrite()
+	virtual bool rewriteTrackedWrite(host_context_t& context) { return false; }
 	// Allocate a new block information structure.
 	virtual RuntimeBlockInfo *allocateBlock() {
 		return new RuntimeBlockInfo();

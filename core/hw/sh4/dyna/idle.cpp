@@ -104,7 +104,7 @@ bool convert(const shil_param& prm, Operand& out)
 bool isPure(const RuntimeBlockInfo& block, std::vector<IdleOp>& ops)
 {
 	// Blocks that check their own code are left alone
-	if (!block.read_only || block.temp_block || block.guest_cycles == 0 || block.guest_cycles > SH4_TIMESLICE
+	if ((!block.read_only && !block.tracked) || block.temp_block || block.guest_cycles == 0 || block.guest_cycles > SH4_TIMESLICE
 			|| block.oplist.size() > MaxBlockOps)
 		return false;
 	switch (block.BlockType)

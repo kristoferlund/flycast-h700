@@ -17,6 +17,8 @@
 #include "hw/sh4/sh4_sched.h"
 #include "hw/sh4/modules/mmu.h"
 #include "oslib/virtmem.h"
+#include "hw/mem/addrspace.h"
+#include "cfg/option.h"
 
 #if defined(__unix__) && defined(DYNA_OPROF)
 #include <opagent.h>
@@ -38,6 +40,105 @@ bool *unprotected_pages;
 static std::set<RuntimeBlockInfo*> *blocks_per_page;
 
 static bm_Map blkmap;
+
+// Pages with both code and data written by the guest. See RuntimeBlockInfo::Track()
+enum class Tracking : u8 { None, Active, Disabled };
+static Tracking *trackedPages;
+static std::map<u32, std::set<RuntimeBlockInfo *>> trackedBlocks;	// key is the page number
+constexpr u32 TRACK_GRANULE = 16;
+static u8 *trackedCode;		// 1 bit per granule
+
+static void untrackPage(u32 page)
+{
+	trackedPages[page] = Tracking::Disabled;
+	bm_UnlockPage(page * PAGE_SIZE);
+	for (RuntimeBlockInfo *block : trackedBlocks[page])
+		block->EnableCheck();
+	trackedBlocks.erase(page);
+	idle_reset();
+}
+
+static void untrackAll()
+{
+	if (trackedPages == nullptr)
+		return;
+	while (!trackedBlocks.empty())
+		untrackPage(trackedBlocks.begin()->first);
+	for (u32 page = 0; page < pageCount; page++)
+		if (trackedPages[page] == Tracking::Active)
+			untrackPage(page);
+	std::fill(trackedPages, trackedPages + pageCount, Tracking::None);
+	memset(trackedCode, 0, RAM_SIZE_MAX / TRACK_GRANULE / 8);
+}
+
+static bool isTrackedCode(u32 offset) {
+	offset /= TRACK_GRANULE;
+	return (trackedCode[offset / 8] >> (offset % 8)) & 1;
+}
+
+/*
+	When the guest writes to a page that contains code, the page is unprotected for good, and the blocks in this page
+	have to check their code each time they are executed. Many games keep variables next to the code, so this is common.
+
+	If the whole guest address space is mapped, protect the page again. The first time an instruction writes data there,
+	it's replaced by a call to bm_TrackedWrite(), which knows where the code is. Anything else that writes to
+	the page, or a change of the code itself, stops the tracking and activates the checks.
+	The result is always the same as with the checks. In particular read_only stays false since it has an effect on
+	the block contents and cycles.
+*/
+void RuntimeBlockInfo::Track()
+{
+	if (addrspace::ramAlias == nullptr || mmu_enabled() || config::GGPOEnable || !IsOnRam(addr) || sh4_code_size == 0)
+		return;
+	const u32 offset = addr & RAM_MASK;
+	const u32 page = offset / PAGE_SIZE;
+	const u32 last = offset + sh4_code_size - 1;
+	if (last / PAGE_SIZE != page || trackedPages[page] == Tracking::Disabled || !blocks_per_page[page].empty())
+		return;
+	if (trackedPages[page] == Tracking::None)
+	{
+		trackedPages[page] = Tracking::Active;
+		bm_LockPage(offset);
+	}
+	for (u32 i = offset / TRACK_GRANULE; i <= last / TRACK_GRANULE; i++)
+		trackedCode[i / 8] |= 1 << (i % 8);
+	trackedBlocks[page].insert(this);
+	tracked = true;
+}
+
+bool bm_IsTrackedData(void *p)
+{
+	if (addrspace::ramAlias == nullptr)
+		return false;
+	const u32 offset = bm_getRamOffset(p);
+	return offset != (u32)-1 && trackedPages[offset / PAGE_SIZE] == Tracking::Active && !isTrackedCode(offset);
+}
+
+template<typename T>
+void DYNACALL bm_TrackedWrite(u32 addr, T data)
+{
+	if (IsOnRam(addr) && (addr & (sizeof(T) - 1)) == 0)
+	{
+		const u32 offset = addr & RAM_MASK;
+		if (trackedPages[offset / PAGE_SIZE] == Tracking::Active)
+		{
+			T *p = (T *)&addrspace::ramAlias[offset];
+			if (!isTrackedCode(offset))
+			{
+				*p = data;
+				return;
+			}
+			if (*p == data)
+				// The code doesn't change
+				return;
+		}
+	}
+	// Faults if the page is protected
+	addrspace::writet<T>(addr, data);
+}
+template void DYNACALL bm_TrackedWrite<u8>(u32 addr, u8 data);
+template void DYNACALL bm_TrackedWrite<u16>(u32 addr, u16 data);
+template void DYNACALL bm_TrackedWrite<u32>(u32 addr, u32 data);
 // Stats
 u32 protected_blocks;
 u32 unprotected_blocks;
@@ -278,6 +379,7 @@ void bm_vmem_pagefill(void** ptr, u32 size_bytes)
 
 void bm_Reset()
 {
+	untrackAll();
 	bm_CleanupDeletedBlocks();
 	protected_blocks = 0;
 	unprotected_blocks = 0;
@@ -327,6 +429,7 @@ void bm_UnlockPage(u32 addr, u32 size)
 
 void bm_ResetCache()
 {
+	untrackAll();
 	sh4Dynarec->reset();
 	addrspace::bm_reset();
 
@@ -386,6 +489,8 @@ void bm_Init()
 {
 	pageCount = RAM_SIZE_MAX / PAGE_SIZE;
 	unprotected_pages = new bool[pageCount];
+	trackedPages = new Tracking[pageCount] {};
+	trackedCode = new u8[RAM_SIZE_MAX / TRACK_GRANULE / 8] {};
 	blocks_per_page = new std::set<RuntimeBlockInfo*>[pageCount];
 
 #ifdef DYNA_OPROF
@@ -406,6 +511,10 @@ void bm_Term()
 #endif
 	bm_Reset();
 	delete[] unprotected_pages;
+	delete[] trackedPages;
+	trackedPages = nullptr;
+	delete[] trackedCode;
+	trackedCode = nullptr;
 	delete[] blocks_per_page;
 }
 
@@ -471,6 +580,12 @@ void RuntimeBlockInfo::Discard()
 	}
 	pre_refs.clear();
 
+	if (tracked)
+	{
+		auto it = trackedBlocks.find((addr & RAM_MASK) / PAGE_SIZE);
+		if (it != trackedBlocks.end())
+			it->second.erase(this);
+	}
 	if (read_only)
 	{
 		// Remove this block from the per-page block lists
@@ -495,6 +610,7 @@ void RuntimeBlockInfo::SetProtectedFlags()
 	{
 		this->read_only = false;
 		unprotected_blocks++;
+		Track();
 		return;
 	}
 	for (u32 addr = this->addr & ~PAGE_MASK; addr < this->addr + sh4_code_size; addr += PAGE_SIZE)
@@ -503,6 +619,7 @@ void RuntimeBlockInfo::SetProtectedFlags()
 		{
 			this->read_only = false;
 			unprotected_blocks++;
+			Track();
 			return;
 		}
 	}
@@ -521,12 +638,20 @@ void RuntimeBlockInfo::SetProtectedFlags()
 bool bm_IsCodePage(u32 addr)
 {
 	addr = (addr & RAM_MASK) / PAGE_SIZE;
+	if (trackedPages[addr] == Tracking::Active)
+		return true;
 	return !unprotected_pages[addr] && !blocks_per_page[addr].empty();
 }
 
 void bm_RamWriteAccess(u32 addr)
 {
 	addr &= RAM_MASK;
+	if (trackedPages[addr / PAGE_SIZE] == Tracking::Active)
+	{
+		// This page only has blocks that check their code
+		untrackPage(addr / PAGE_SIZE);
+		return;
+	}
 	if (unprotected_pages[addr / PAGE_SIZE])
 		return;
 

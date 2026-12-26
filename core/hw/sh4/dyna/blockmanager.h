@@ -43,6 +43,9 @@ struct RuntimeBlockInfo
 	BlockEndType BlockType;
 	bool has_jcond;
 	bool read_only;
+	// The code is in a page where the guest also writes data, but these writes are tracked: the block doesn't need
+	// to check its code until EnableCheck() is called
+	bool tracked = false;
 
 	std::vector<shil_opcode> oplist;
 	//predecessors references
@@ -64,6 +67,12 @@ struct RuntimeBlockInfo
 
 	void Discard();
 	void SetProtectedFlags();
+
+	// From now on, the block must check its code each time it's executed
+	virtual void EnableCheck() {}
+
+private:
+	void Track();
 };
 
 void bm_WriteBlockMap(const std::string& file);
@@ -99,6 +108,11 @@ bool bm_IsCodePage(u32 addr);
 void bm_LockPage(u32 addr, u32 size = PAGE_SIZE);
 void bm_UnlockPage(u32 addr, u32 size = PAGE_SIZE);
 u32 bm_getRamOffset(void *p);
+// True if the page is tracked and there's no code at this address
+bool bm_IsTrackedData(void *p);
+// Memory write for the instructions that have been found writing to a tracked page
+template<typename T>
+void DYNACALL bm_TrackedWrite(u32 addr, T data);
 
 #else
 

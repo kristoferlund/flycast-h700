@@ -392,7 +392,7 @@ private:
 				return false;
 			n.address |= gpr((c >> 16) & 31);
 			n.mem = Guest;
-			if ((c & 0xF000) == 0x4000)			// uxtw: may be replaced by a call
+			if ((c & 0xF000) == 0x4000 || n.store)	// may be replaced by a call
 			{
 				n.clobbers = Scratch;
 				n.writesFlags = true;

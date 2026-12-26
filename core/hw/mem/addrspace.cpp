@@ -342,6 +342,7 @@ void term()
 
 u8* ram_base;
 bool fullSpace;
+u8 *ramAlias;
 
 #if HOST_CPU == CPU_ARM64 && defined(__linux__) && !defined(__ANDROID__) && FEAT_SHREC == DYNAREC_JIT
 #define USE_FULL_SPACE
@@ -351,6 +352,9 @@ bool fullSpace;
 static u64 aramOffset() {
 	return fullSpace ? 4_GB : 512_MB;
 }
+
+// After the writable AICA RAM
+constexpr u64 RAM_ALIAS = 4_GB + ARAM_SIZE_MAX;
 
 // Protects or unprotects a range in all the mirrors that are write protected.
 // offset is in the first 512 MB
@@ -441,7 +445,7 @@ bool reserve()
 	constexpr size_t memSize = RAM_SIZE_MAX + VRAM_SIZE_MAX + ARAM_SIZE_MAX + elan::ERAM_SIZE_MAX;
 	fullSpace = false;
 #ifdef USE_FULL_SPACE
-	if (getenv("FLYCAST_SMALL_VMEM") == nullptr && virtmem::init((void**)&ram_base, (void**)&p_sh4rcb, memSize, 4_GB))
+	if (getenv("FLYCAST_SMALL_VMEM") == nullptr && virtmem::init((void**)&ram_base, (void**)&p_sh4rcb, memSize, 4_GB + RAM_SIZE_MAX))
 	{
 		fullSpace = true;
 		return true;
@@ -517,8 +521,10 @@ void initMappings()
 				{0xA4000000, 0xA5000000,       MAP_VRAM_START_OFFSET, VRAM_SIZE,  true},
 				{0xA6000000, 0xA7000000,       MAP_VRAM_START_OFFSET, VRAM_SIZE,  true},
 				{0xAC000000, 0xB0000000,        MAP_RAM_START_OFFSET,  RAM_SIZE,  true},
+				{RAM_ALIAS, RAM_ALIAS + RAM_SIZE, MAP_RAM_START_OFFSET, RAM_SIZE,  true},
 			};
 			virtmem::create_mappings(&mirrors[0], std::size(mirrors));
+			ramAlias = ram_base + RAM_ALIAS;
 		}
 
 		// Point buffers to actual data pointers
@@ -546,6 +552,7 @@ void release()
 	{
 		virtmem::destroy();
 		ram_base = nullptr;
+		ramAlias = nullptr;
 	}
 	else
 	{

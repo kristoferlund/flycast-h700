@@ -47,6 +47,8 @@ using namespace vixl::aarch64;
 #include "oslib/virtmem.h"
 #include "emulator.h"
 
+static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable);
+
 struct DynaRBI : RuntimeBlockInfo
 {
 	DynaRBI(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer)
@@ -57,6 +59,20 @@ struct DynaRBI : RuntimeBlockInfo
 	int condReg = -1;
 	// Compiled without mmu: each exit is a single instruction
 	bool shortExits = false;
+	// Offset of the code that checks the block if it's tracked. The first instruction is replaced by a branch
+	// to this offset when the block must be checked
+	u32 checkOffset = 0;
+
+	void EnableCheck() override
+	{
+		if (checkOffset == 0)
+			return;
+		jitWriteProtect(codeBuffer, false);
+		u32 *start = (u32 *)code;
+		*start = 0x14000000 | (checkOffset / 4);	// b
+		virtmem::flush_cache(CC_RW2RX(start), CC_RW2RX(start + 1), start, start + 1);
+		jitWriteProtect(codeBuffer, true);
+	}
 
 private:
 	Sh4Context& sh4ctx;
@@ -100,6 +116,8 @@ static DynaCode *sqStub[STUB_GREGS];
 // With a full address space, an access is a single instruction and it's replaced by a call to one of these.
 // They take the address in any register: w0 or w19-w26.
 enum DirectAccess { DA_Read8, DA_Read16, DA_Read32, DA_ReadF, DA_Write8, DA_Write16, DA_Write32, DA_WriteF, DA_Sq, DA_SqF, DA_Count };
+static DynaCode *trackedStub[3][STUB_GREGS + 1][STUB_GREGS + 1];	// size 1, 2, 4. The value can also be in w1
+static DynaCode *trackedStubF[STUB_GREGS + 1][STUB_FREGS];
 static DynaCode *directStub[DA_Count][STUB_GREGS + 1][STUB_GREGS];
 static DynaCode *sqStubF[STUB_FREGS];
 static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
@@ -294,7 +312,7 @@ public:
 		//printf("REC-ARM64 compiling %08x\n", block->addr);
 		jitWriteProtect(codeBuffer, false);
 		this->block = block;
-		CheckBlock(force_checks, block);
+		CheckBlock(force_checks && !block->tracked, block);
 		
 		// run register allocator
 		regalloc.DoAlloc(block);
@@ -1043,6 +1061,15 @@ public:
 		Mov(w1, w0);
 		const ptrdiff_t returnOffset = GetBuffer()->GetCursorOffset();
 		B(&cycles_remaining);
+		if (force_checks && block->tracked)
+		{
+			verify(prologueOffset == 0);
+			rbi->checkOffset = (u32)GetBuffer()->GetCursorOffset();
+			CheckBlock(true, block);
+			// This replaces the first instruction
+			Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+			b(-((ptrdiff_t)GetBuffer()->GetCursorOffset() / kInstructionSize - 1));
+		}
 
 		FinalizeCode();
 		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
@@ -1827,6 +1854,42 @@ public:
 		if (!addrspace::fullSpace)
 			return;
 		static_assert(STUB_GREGS == STUB_FREGS);
+		for (int a = 0; a <= STUB_GREGS; a++)
+		{
+			const Register addr(a == 0 ? 0 : FIRST_GREG + a - 1, 32);
+			for (int size = 0; size < 3; size++)
+				for (int v = 0; v <= STUB_GREGS; v++)
+				{
+					const Register value(v == STUB_GREGS ? 1 : FIRST_GREG + v, 32);
+					trackedStub[size][a][v] = GetCursorAddress<DynaCode *>();
+					if (a != 0)
+						Mov(w0, addr);
+					if (size == 0)
+					{
+						Uxtb(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u8>);
+					}
+					else if (size == 1)
+					{
+						Uxth(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u16>);
+					}
+					else
+					{
+						if (v != STUB_GREGS)
+							Mov(w1, value);
+						GenBranchRuntime(bm_TrackedWrite<u32>);
+					}
+				}
+			for (int v = 0; v < STUB_FREGS; v++)
+			{
+				trackedStubF[a][v] = GetCursorAddress<DynaCode *>();
+				if (a != 0)
+					Mov(w0, addr);
+				Fmov(w1, VRegister(FIRST_FREG + v, 32));
+				GenBranchRuntime(bm_TrackedWrite<u32>);
+			}
+		}
 		for (int access = 0; access < DA_Count; access++)
 			for (int a = 0; a <= STUB_GREGS; a++)
 				for (int v = 0; v < STUB_GREGS; v++)
@@ -2793,6 +2856,56 @@ public:
 		context.pc = (uintptr_t)CC_RW2RX(code_rewrite);
 		jitWriteProtect(*codeBuffer, true);
 
+		return true;
+	}
+
+	bool rewriteTrackedWrite(host_context_t &context) override
+	{
+		if (codeBuffer == nullptr || mmu_enabled() || !addrspace::fullSpace)
+			return false;
+		u32 *code_ptr = (u32 *)CC_RX2RW(context.pc);
+		if ((u8 *)code_ptr < (u8 *)codeBuffer->getBase()
+				|| (u8 *)code_ptr >= (u8 *)codeBuffer->getBase() + codeBuffer->getSize())
+			return false;
+		const u32 op = *code_ptr;
+		// str rV, [x27, wA, uxtw]	or for a known address
+		// str rV, [x27, x0]
+		const int addrReg = (op >> 16) & 31;
+		if ((op & 0xFFE0) != 0x4B60 && ((op & 0xFFE0) != 0x6B60 || addrReg != 0))
+			return false;
+		const int addr = addrReg == 0 ? 0 : addrReg - FIRST_GREG + 1;
+		if (addr < 0 || addr > STUB_GREGS)
+			return false;
+		const int rt = op & 31;
+		int value = rt == 1 ? STUB_GREGS : rt - FIRST_GREG;
+		DynaCode *stub;
+		if ((op & 0xFFE00000) == 0xBC200000)
+		{
+			value = rt - FIRST_FREG;
+			if (value < 0 || value >= STUB_FREGS)
+				return false;
+			stub = trackedStubF[addr][value];
+		}
+		else
+		{
+			if (value < 0 || value > STUB_GREGS)
+				return false;
+			switch (op & 0xFFE00000)
+			{
+			case 0x38200000: stub = trackedStub[0][addr][value]; break;
+			case 0x78200000: stub = trackedStub[1][addr][value]; break;
+			case 0xB8200000: stub = trackedStub[2][addr][value]; break;
+			default: return false;
+			}
+		}
+		jitWriteProtect(*codeBuffer, false);
+		{
+			Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+			assembler.GenCall(stub);
+			assembler.Finalize(true);
+		}
+		jitWriteProtect(*codeBuffer, true);
+		context.pc = (uintptr_t)CC_RW2RX(code_ptr);
 		return true;
 	}
 

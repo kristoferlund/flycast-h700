@@ -74,6 +74,8 @@ extern u8* ram_base;
 // directly as an offset. P1 and P2 are then mirrored too. Anything not mapped faults and takes the slow path.
 // Otherwise only the first 512 MB are available and the region bits must be cleared.
 extern bool fullSpace;
+// Mirror of the main RAM that is never write protected, or null
+extern u8 *ramAlias;
 
 static inline bool virtmemEnabled() {
 	return ram_base != nullptr;
