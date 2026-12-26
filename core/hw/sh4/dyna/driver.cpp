@@ -351,6 +351,15 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 	return (void*)rv;
 }
 
+void DYNACALL rdv_ExitBlock(u8 *code, u32 branch)
+{
+	RuntimeBlockInfoPtr rbi = bm_GetBlock(code);
+	if (!rbi)
+		rbi = bm_GetStaleBlock(code);
+	verify(rbi != nullptr);
+	Sh4cntx.pc = branch ? rbi->BranchBlock : rbi->NextBlock;
+}
+
 void Sh4Recompiler::Reset(bool hard)
 {
 	super::Reset(hard);

@@ -29,6 +29,8 @@ void rdv_SetFailedToFindBlockHandler(void (*handler)());
 
 //code -> pointer to code of block, dpc -> if dynamic block, pc. if cond, 0 for next, 1 for branch
 void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc);
+// Set pc to the next (branch = 0) or branch (branch = 1) address of the block containing this code
+void DYNACALL rdv_ExitBlock(u8 *code, u32 branch);
 
 //Value to be returned when the block manager failed to find a block,
 //should call rdv_FailedToFindBlock and then jump to the return value

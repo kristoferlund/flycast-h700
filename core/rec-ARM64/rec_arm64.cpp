@@ -55,6 +55,8 @@ struct DynaRBI : RuntimeBlockInfo
 
 	// Host register holding the branch condition (0 or 1) at the end of the block, or -1
 	int condReg = -1;
+	// Compiled without mmu: each exit is a single instruction
+	bool shortExits = false;
 
 private:
 	Sh4Context& sh4ctx;
@@ -77,6 +79,8 @@ static DynaCode *checkBlockFpu;
 static DynaCode *linkBlockGenericStub;
 static DynaCode *linkBlockBranchStub;
 static DynaCode *linkBlockNextStub;
+static DynaCode *exitBlockBranchStub;
+static DynaCode *exitBlockNextStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
 
@@ -1013,6 +1017,7 @@ public:
 		}
 		DynaRBI *rbi = static_cast<DynaRBI *>(block);
 		rbi->condReg = -1;
+		rbi->shortExits = !mmu_enabled();
 		if (block->BlockType == BET_Cond_0 || block->BlockType == BET_Cond_1)
 		{
 			// Use the value in the host register instead of loading back what was just stored
@@ -1271,63 +1276,47 @@ public:
 			Nop();
 	}
 
-	// 1 op if the target is linked or can be, 4 ops otherwise
-	void GenBlockExit(RuntimeBlockInfo *target, DynaCode *linkStub, u32 pc)
+	// Number of instructions reserved for each static exit of a block
+	static int blockExitSize(RuntimeBlockInfo *block) {
+		return static_cast<DynaRBI *>(block)->shortExits ? 1 : 4;
+	}
+
+	void GenBlockExit(RuntimeBlockInfo *block, bool branch)
 	{
-#ifndef NO_BLOCK_LINKING
-		if (target != nullptr)
-		{
-			GenBranch((DynaCode *)target->code);
-			return;
-		}
-		if (!mmu_enabled() && sh4ctx.CpuRunning)
-		{
-			GenCall(linkStub);
-			return;
-		}
+		const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + blockExitSize(block) * kInstructionSize;
+		RuntimeBlockInfo *target = branch ? block->pBranchBlock : block->pNextBlock;
+#ifdef NO_BLOCK_LINKING
+		const bool linking = false;
+#else
+		const bool linking = true;
 #endif
-		Mov_2ops(w29, pc);
-		Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-		GenBranch(arm64_no_update);
+		// The CpuRunning tests are needed when transitioning to disabled mmu
+		if (linking && target != nullptr)
+			GenBranch((DynaCode *)target->code);
+		else if (linking && !mmu_enabled() && sh4ctx.CpuRunning)
+			GenCall(branch ? linkBlockBranchStub : linkBlockNextStub);
+		else if (blockExitSize(block) == 1)
+			GenCall(branch ? exitBlockBranchStub : exitBlockNextStub);
+		else
+		{
+			Mov_2ops(w29, branch ? block->BranchBlock : block->NextBlock);
+			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+			GenBranch(arm64_no_update);
+		}
+		while (GetBuffer()->GetCursorOffset() < endOffset)
+			Nop();
 	}
 
 	u32 RelinkBlock(RuntimeBlockInfo *block)
 	{
 		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
-		// The CpuRunning tests are needed when transitioning to disabled mmu
 		switch (block->BlockType)
 		{
 
 		case BET_StaticJump:
 		case BET_StaticCall:
 			// next_pc = block->BranchBlock;
-#ifndef NO_BLOCK_LINKING
-			if (block->pBranchBlock != NULL)
-			{
-				GenBranch((DynaCode *)block->pBranchBlock->code);
-				Nop();
-				Nop();
-				Nop();
-			}
-			else
-			{
-				if (!mmu_enabled() && sh4ctx.CpuRunning)
-				{
-					GenCall(linkBlockGenericStub);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-#else
-			{
-#endif
-				{
-					Mov_2ops(w29, block->BranchBlock);
-					Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-					GenBranch(arm64_no_update);
-				}
-			}
+			GenBlockExit(block, true);
 			break;
 
 		case BET_Cond_0:
@@ -1346,8 +1335,8 @@ public:
 				else
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
 
-				// The code must always have the same size: cond. branch + 2 * 4 ops
-				const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + 9 * kInstructionSize;
+				// The code must always have the same size
+				const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + (1 + 2 * blockExitSize(block)) * kInstructionSize;
 				bool branchDone = false;
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
@@ -1371,10 +1360,10 @@ public:
 						Cbz(cond, &branch_not_taken);
 					else
 						Cbnz(cond, &branch_not_taken);
-					GenBlockExit(block->pBranchBlock, linkBlockBranchStub, block->BranchBlock);
+					GenBlockExit(block, true);
 					Bind(&branch_not_taken);
 				}
-				GenBlockExit(block->pNextBlock, linkBlockNextStub, block->NextBlock);
+				GenBlockExit(block, false);
 				// Never executed
 				while (GetBuffer()->GetCursorOffset() < endOffset)
 					Nop();
@@ -1706,6 +1695,18 @@ public:
 		Sub(x0, lr, 4);	// go before the call
 		GenCallRuntime(rdv_LinkBlock);	// returns an RX addr
 		Br(x0);
+
+		// Leave a block that can't be linked: cpu stopped or mmu just enabled
+		exitBlockBranchStub = GetCursorAddress<DynaCode *>();
+		Label exitBlockShared;
+		Mov(w1, 1);
+		B(&exitBlockShared);
+		exitBlockNextStub = GetCursorAddress<DynaCode *>();
+		Mov(w1, 0);
+		Bind(&exitBlockShared);
+		Sub(x0, lr, 4);
+		GenCallRuntime(rdv_ExitBlock);
+		B(&do_interrupts);
 
 		// Store Queue write handlers
 		Label writeStoreQueue32Label;
