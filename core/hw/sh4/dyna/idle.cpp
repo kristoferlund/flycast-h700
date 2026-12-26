@@ -286,7 +286,6 @@ bool skipLoop(IdleBlock& first)
 	const int slices = ctx.sh4_sched_next / SH4_TIMESLICE;
 	const int budget = ctx.cycle_counter + slices * SH4_TIMESLICE;
 
-	// jdyn is only read after it's been written by the same block, but keep it exact anyway
 	Sh4Context copy = ctx;
 	const IdleBlock *blocks[MaxLoopBlocks];
 	int count = 0;
@@ -302,6 +301,8 @@ bool skipLoop(IdleBlock& first)
 			return false;
 	} while (pc != first.pc);
 
+	// Not a guest register: only valid inside a block, and the generated code may not even store it
+	copy.jdyn = ctx.jdyn;
 	if (memcmp(&copy, &ctx, sizeof(ctx)) != 0)
 		return false;
 

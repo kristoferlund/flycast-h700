@@ -42,6 +42,7 @@ using namespace vixl::aarch64;
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_rom.h"
 #include "arm64_regalloc.h"
+#include "arm64_sched.h"
 #include "hw/mem/addrspace.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
@@ -298,6 +299,7 @@ public:
 		// The call is out of line so that the common case doesn't take a branch
 		Label sched_call;
 		Label cycles_remaining;
+		const ptrdiff_t prologueOffset = GetBuffer()->GetCursorOffset();
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Tbnz(w1, 31, &sched_call);
 		Bind(&cycles_remaining);
@@ -338,13 +340,14 @@ public:
 			case shop_jcond:
 			case shop_jdyn:
 				{
-					const Register rd = regalloc.MapRegister(op.rd);
+					// The value is kept in w29 for the branching at the end of the block.
+					// It isn't written to the context without mmu. See Arm64RegAlloc::Writeback()
 					if (op.rs2.is_imm())
-						Add(rd, regalloc.MapRegister(op.rs1), op.rs2._imm);
+						Add(w29, regalloc.MapRegister(op.rs1), op.rs2._imm);
 					else
-						Mov(rd, regalloc.MapRegister(op.rs1));
-					// Save it for the branching at the end of the block
-					Mov(w29, rd);
+						Mov(w29, regalloc.MapRegister(op.rs1));
+					if (mmu_enabled())
+						Mov(regalloc.MapRegister(op.rd), w29);
 				}
 				break;
 
@@ -1033,10 +1036,58 @@ public:
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
 		Mov(w1, w0);
+		const ptrdiff_t returnOffset = GetBuffer()->GetCursorOffset();
 		B(&cycles_remaining);
 
+		FinalizeCode();
+		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
+			ScheduleBlock(prologueOffset, block->relink_offset, returnOffset);
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
+	}
+
+	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd, ptrdiff_t returnOffset)
+	{
+		u32 *prologue = GetBuffer()->GetOffsetAddress<u32 *>(prologueOffset);
+		// The prologue is ldr w1 / tbnz / sub / str. The body starts after the tbnz
+		u32 *body = prologue + 2;
+		u32 *end = GetBuffer()->GetOffsetAddress<u32 *>(bodyEnd);
+		verify((prologue[1] & 0xFF00001F) == 0x37000001);
+		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr));
+		scheduler.run(body, end);
+
+		// Move up to 2 loads of guest registers between the load of the cycle counter and the test.
+		// The host registers they use are preserved when the test calls the scheduler.
+		int moved = 0;
+		for (u32 *p = body; p < end && p < body + 10 && moved < 2; p++)
+		{
+			bool independent = true;
+			for (u32 *q = prologue + 1 + moved + 1; q < p && independent; q++)
+				independent = scheduler.independent(*q, *p);
+			if (!independent)
+			{
+				// the scheduler doesn't know this instruction or it's needed
+				if (!scheduler.isKnown(*p))
+					break;
+				continue;
+			}
+			if (!scheduler.isKnown(*p))
+				break;
+			if (!scheduler.isStateLoad(*p))
+				continue;
+			u32 *dest = prologue + 1 + moved;
+			std::rotate(dest, p, p + 1);
+			moved++;
+		}
+		if (moved > 0)
+		{
+			// Fix the offset of the test and the return branch
+			u32& test = prologue[1 + moved];
+			test = (test & ~(0x3FFF << 5)) | ((((test >> 5) & 0x3FFF) - moved) & 0x3FFF) << 5;
+			u32& ret = *GetBuffer()->GetOffsetAddress<u32 *>(returnOffset);
+			verify((ret & 0xFC000000) == 0x14000000);
+			ret = (ret & 0xFC000000) | ((ret + moved) & 0x03FFFFFF);
+		}
 	}
 
 	void canonStart(const shil_opcode *op)
@@ -1220,6 +1271,26 @@ public:
 			Nop();
 	}
 
+	// 1 op if the target is linked or can be, 4 ops otherwise
+	void GenBlockExit(RuntimeBlockInfo *target, DynaCode *linkStub, u32 pc)
+	{
+#ifndef NO_BLOCK_LINKING
+		if (target != nullptr)
+		{
+			GenBranch((DynaCode *)target->code);
+			return;
+		}
+		if (!mmu_enabled() && sh4ctx.CpuRunning)
+		{
+			GenCall(linkStub);
+			return;
+		}
+#endif
+		Mov_2ops(w29, pc);
+		Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
+		GenBranch(arm64_no_update);
+	}
+
 	u32 RelinkBlock(RuntimeBlockInfo *block)
 	{
 		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
@@ -1275,69 +1346,38 @@ public:
 				else
 					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
 
-				Label branch_not_taken;
-
-				if (block->BlockType & 1)
-					Cbz(cond, &branch_not_taken);
-				else
-					Cbnz(cond, &branch_not_taken);
+				// The code must always have the same size: cond. branch + 2 * 4 ops
+				const ptrdiff_t endOffset = GetBuffer()->GetCursorOffset() + 9 * kInstructionSize;
+				bool branchDone = false;
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
-					GenBranch((DynaCode *)block->pBranchBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
+					// Branch directly to the target if it's close enough
+					const ptrdiff_t offset = (uintptr_t)block->pBranchBlock->code - GetCursorAddress<uintptr_t>();
+					if (offset >= -1024 * 1024 && offset < 1024 * 1024)
 					{
-						GenCall(linkBlockBranchStub);
-						Nop();
-						Nop();
-						Nop();
+						if (block->BlockType & 1)
+							cbnz(cond, offset >> 2);
+						else
+							cbz(cond, offset >> 2);
+						branchDone = true;
 					}
-					else
-#else
-				{
+				}
 #endif
-					{
-						Mov_2ops(w29, block->BranchBlock);
-						Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-						GenBranch(arm64_no_update);
-					}
-				}
-
-				Bind(&branch_not_taken);
-
-#ifndef NO_BLOCK_LINKING
-				if (block->pNextBlock != NULL)
+				if (!branchDone)
 				{
-					GenBranch((DynaCode *)block->pNextBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
-					{
-						GenCall(linkBlockNextStub);
-						Nop();
-						Nop();
-						Nop();
-					}
+					Label branch_not_taken;
+					if (block->BlockType & 1)
+						Cbz(cond, &branch_not_taken);
 					else
-#else
-				{
-#endif
-					{
-						Mov_2ops(w29, block->NextBlock);
-						Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-						GenBranch(arm64_no_update);
-					}
+						Cbnz(cond, &branch_not_taken);
+					GenBlockExit(block->pBranchBlock, linkBlockBranchStub, block->BranchBlock);
+					Bind(&branch_not_taken);
 				}
+				GenBlockExit(block->pNextBlock, linkBlockNextStub, block->NextBlock);
+				// Never executed
+				while (GetBuffer()->GetCursorOffset() < endOffset)
+					Nop();
 			}
 			break;
 
@@ -2931,6 +2971,9 @@ void Arm64RegAlloc::Preload(u32 reg, eReg nreg)
 }
 void Arm64RegAlloc::Writeback(u32 reg, eReg nreg)
 {
+	if (reg == reg_pc_dyn && !mmu_enabled())
+		// Only used at the end of the block, from w29
+		return;
 	assembler->Str(Register(nreg, 32), assembler->sh4_context_mem_operand((Sh4RegType)reg));
 }
 void Arm64RegAlloc::Preload_FPU(u32 reg, eFReg nreg)
