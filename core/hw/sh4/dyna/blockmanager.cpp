@@ -7,6 +7,7 @@
 #include <set>
 #include <map>
 #include "blockmanager.h"
+#include "idle.h"
 #include "ngen.h"
 
 #include "hw/sh4/sh4_core.h"
@@ -343,6 +344,7 @@ void bm_ResetCache()
 	}
 
 	blkmap.clear();
+	idle_reset();
 	// blkmap includes temp blocks as well
 	all_temp_blocks.clear();
 
@@ -367,6 +369,7 @@ void bm_ResetCache()
 
 void bm_ResetTempCache(bool full)
 {
+	idle_reset();
 	if (!full)
 	{
 		for (const auto& block : all_temp_blocks)
@@ -512,6 +515,13 @@ void RuntimeBlockInfo::SetProtectedFlags()
 			bm_LockPage(addr);
 		block_list.insert(this);
 	}
+}
+
+// True if a write to this page may discard blocks
+bool bm_IsCodePage(u32 addr)
+{
+	addr = (addr & RAM_MASK) / PAGE_SIZE;
+	return !unprotected_pages[addr] && !blocks_per_page[addr].empty();
 }
 
 void bm_RamWriteAccess(u32 addr)
