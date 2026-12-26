@@ -1,4 +1,4 @@
-Dreamcast libretro core for handhelds with the Allwinner H700 (64-bit ARM Linux, glibc 2.41 or newer, OpenGL ES 3).
+Dreamcast libretro core for handhelds with the Allwinner H700 (64-bit ARM Linux, glibc 2.38 or newer, OpenGL ES 3).
 
 - `flycast-h700-*-aarch64.tar.gz`: the core, `flycast_libretro.so`, ready to use
 - `flycast-h700-*-source.tar.gz`: the complete source of that core
