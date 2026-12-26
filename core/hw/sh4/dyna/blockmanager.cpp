@@ -362,6 +362,7 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
 
 	del_blocks.push_back(block_ptr);
 	block_ptr->Discard();
+	idle_reset();
 }
 
 void bm_Periodical_1s()
