@@ -23,6 +23,7 @@
 
 #include <sstream>
 #include "arm7_rec.h"
+#include "hw/aica/aica_if.h"
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
 //#include <aarch32/disasm-aarch32.h>
@@ -507,9 +508,37 @@ class Arm7Compiler : public MacroAssembler
 				Mov(w1, regalloc->map(op.arg[2].getReg().armreg));
 		}
 
-		call(recompiler::getMemOp(op.op_type == ArmOp::LDR, op.byte_xfer));
+		// Access aica ram directly. Registers and rotated loads need a function call.
+		const bool load = op.op_type == ArmOp::LDR;
+		Label slowPath, done;
+		Tbnz(w0, 23, &slowPath);
+		if (op.byte_xfer)
+		{
+			And(w3, w0, ARAM_MASK);
+			if (load)
+				Ldrb(w0, MemOperand(x29, x3));
+			else
+				Strb(w1, MemOperand(x29, x3));
+		}
+		else
+		{
+			if (load)
+			{
+				Tst(w0, 3);
+				B(&slowPath, ne);
+			}
+			And(w3, w0, ARAM_MASK & ~3);
+			if (load)
+				Ldr(w0, MemOperand(x29, x3));
+			else
+				Str(w1, MemOperand(x29, x3));
+		}
+		B(&done);
+		Bind(&slowPath);
+		call(recompiler::getMemOp(load, op.byte_xfer));
+		Bind(&done);
 
-		if (op.op_type == ArmOp::LDR)
+		if (load)
 			Mov(regalloc->map(op.rd.getReg().armreg), w0);
 	}
 
@@ -689,6 +718,7 @@ public:
 
 		Mov(x28, x0);		// arm7 registers
 		Mov(x26, x1);		// lookup base
+		Mov(x29, (uintptr_t)&aica_ram[0]);
 
 		// arm_dispatch:
 		Bind(&arm_dispatch_label);
