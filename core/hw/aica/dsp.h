@@ -60,6 +60,8 @@ extern DSPState state;
 
 void init();
 void term();
+// Recompile the program if needed. Returns false if there's no program to run.
+bool prepare();
 void step();
 void writeProg(u32 addr);
 
@@ -98,6 +100,45 @@ struct Instruction
 	bool ADREB; //MRQ set
 	bool NXADR; //MRQ set
 };
+
+//
+// DSP worker thread (dsp_thread.cpp)
+//
+// Runs the DSP program and the final mix of each sample on another core. The emulation thread queues
+// everything they depend on and doesn't wait for the result, so the sound data is unchanged and only
+// produced slightly later.
+// Anything that accesses the DSP state, its registers or its ring buffer must call sync() first.
+
+struct alignas(64) DeferredSample
+{
+	s32 mixs[16];		// DSP inputs
+	u16 outVol[16];		// DSP output level and pan
+	s32 mixl;			// direct output, CDDA included
+	s32 mixr;
+	s32 beep;			// VMU beep
+	s16 exts[2];		// CDDA
+	u16 mvol;			// master volume register
+	bool mute;
+};
+
+// Must be followed by commit()
+DeferredSample& nextSample();
+void commit();
+// Hands the queued samples over to the worker thread without waiting for them.
+void flush();
+void stopThread();
+
+// Samples that have been queued but not known to be complete. Only used by the producer thread.
+extern bool samplesPending;
+void syncPending();
+
+// Waits until all the queued samples have been output.
+static inline void sync() {
+	if (samplesPending)
+		syncPending();
+}
+// Same but only if the given aica ram range overlaps the memory used by the DSP
+void syncRam(u32 addr, u32 size);
 
 void DecodeInst(const u32 *IPtr, Instruction *i);
 u16 DYNACALL PACK(s32 val);

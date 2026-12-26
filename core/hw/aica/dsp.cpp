@@ -125,11 +125,12 @@ void writeProg(u32 addr)
 
 void term()
 {
+	stopThread();
 	state.stopped = true;
 	recTerm();
 }
 
-void step()
+bool prepare()
 {
 	if (state.dirty)
 	{
@@ -144,9 +145,13 @@ void step()
 		if (!state.stopped)
 			recompile();
 	}
-	if (state.stopped)
-		return;
-	runStep();
+	return !state.stopped;
+}
+
+void step()
+{
+	if (prepare())
+		runStep();
 }
 
 } // namespace aica::dsp

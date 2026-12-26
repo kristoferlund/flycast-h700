@@ -35,6 +35,8 @@ T readRegInternal(u32 addr)
 {
 	addr &= 0x7FFF;
 
+	if (addr >= 0x4000)
+		dsp::sync();
 	if (addr >= 0x2800 && addr < 0x2818)
 	{
 		sgc::ReadCommonReg(addr, sizeof(T) == 1);
@@ -87,6 +89,7 @@ static void writeCommonReg8(u32 reg, u8 data)
 	if (reg == 0x2804 || reg == 0x2805)
 	{
 		using namespace dsp;
+		sync();
 		state.RBL = (8192 << CommonData->RBL) - 1;
 		state.RBP = (CommonData->RBP * 2048) & ARAM_MASK;
 		state.dirty = true;
@@ -134,6 +137,10 @@ void writeRegInternal(u32 addr, T data)
 			INFO_LOG(AICA, "Unaligned DSP register write @ %x", addr);
 			return;
 		}
+		if (addr < 0x4000 && ReadMemArr<T>(aica_reg, addr) == data)
+			// Nothing to update or recompile
+			return;
+		dsp::sync();
 		if (addr >= 0x4000 && addr < 0x4580)
 		{
 			// DSP TEMP/MEMS
@@ -205,6 +212,7 @@ template void writeRegInternal<>(u32 addr, u32 data);
 
 void initMem()
 {
+	dsp::sync();
 	memset(aica_reg, 0, sizeof(aica_reg));
 	aica_ram[ARAM_SIZE - 1] = 1;
 	aica_ram.zero();

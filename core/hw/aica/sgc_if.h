@@ -1,10 +1,16 @@
 #pragma once
 #include "types.h"
 
+namespace aica::dsp {
+struct DeferredSample;
+}
+
 namespace aica::sgc
 {
 
 void AICA_Sample();
+// Runs the DSP and the final mix of consecutive samples. Called by the DSP worker thread.
+void processDeferred(const dsp::DeferredSample *samples, u32 count);
 
 void WriteChannelReg(u32 channel, u32 reg, int size);
 

@@ -21,6 +21,7 @@
 #include "stdclass.h"
 #include "cfg/option.h"
 #include "hw/aica/aica_if.h"
+#include "hw/aica/dsp.h"
 #include "imgread/common.h"
 #include "hw/naomi/naomi_cart.h"
 #include "reios/reios.h"
@@ -746,6 +747,8 @@ void Emulator::runInternal()
 				}
 			} while (resetRequested);
 		}
+		// Output all the samples of this run
+		aica::dsp::sync();
 	} catch (...) {
 		runner.term();
 		throw;
@@ -1081,6 +1084,8 @@ bool Emulator::render()
 void Emulator::vblank()
 {
 	EventManager::event(Event::VBlank);
+	// Don't hold back the samples of this frame
+	aica::dsp::flush();
 	runner.execTasks();
 	// Time out if a frame hasn't been rendered for 50 ms
 	if (!config::VblankPacing && sh4_sched_now64() - startTime <= 50_sh4ms)

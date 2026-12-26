@@ -414,6 +414,9 @@ enum PCMSType
 
 */
 
+// DSP inputs of the current sample
+static SampleType dspMixs[16];
+
 struct ChannelEx
 {
 	static ChannelEx Chans[64];
@@ -907,7 +910,7 @@ struct ChannelEx
 	//ISEL
 	void UpdateDSPMIX()
 	{
-		VolMix.DSPOut = &dsp::state.MIXS[ccd->ISEL];
+		VolMix.DSPOut = &dspMixs[ccd->ISEL];
 	}
 	//TL,DISDL,DIPAN,IMXL
 	void UpdateAtts()
@@ -1566,12 +1569,105 @@ constexpr int CDDA_SIZE = 2352 / 2;
 static s16 cdda_sector[CDDA_SIZE];
 static u32 cdda_index = CDDA_SIZE;
 
+// Registers used by the final mix
+struct OutputRegs
+{
+	u16 mvol;		// MVOL, DAC18B, Mono
+
+	u32 level() const { return mvol & 0xf; }
+	bool dac18b() const { return (mvol >> 8) & 1; }
+	bool mono() const { return (mvol >> 15) & 1; }
+
+	static u16 read() { return *(const u16 *)CommonData; }
+};
+
+static inline void finalMix(OutputRegs regs, SampleType beepSample, SampleType& mixl, SampleType& mixr)
+{
+	mixl += beepSample;
+	mixr += beepSample;
+
+	// Mono
+	if (regs.mono())
+		mixl = mixr = FPs(mixl + mixr, 1);
+
+	//MVOL !
+	//we want to make sure mix* is *At least* 23 bits wide here, so 64 bit mul !
+	s32 val = volume_lut[regs.level()];
+	mixl = (s32)FPMul<s64>(mixl, val, 15);
+	mixr = (s32)FPMul<s64>(mixr, val, 15);
+
+	if (regs.dac18b())
+	{
+		//If 18 bit output , make it 16b :p
+		mixl = FPs(mixl, 2);
+		mixr = FPs(mixr, 2);
+	}
+
+	//Sample is ready ! clip/saturate and store :}
+
+#ifdef CLIP_WARN
+	if ((s16)mixl != mixl || (s16)mixr != mixr)
+		printf("Clipped mixl %d mixr %d\n", mixl, mixr);
+#endif
+
+	mixl = std::clamp(mixl, -32768, 32767);
+	mixr = std::clamp(mixr, -32768, 32767);
+}
+
+static inline void mixDspOutput(u32 index, u32 volume, SampleType& mixl, SampleType& mixr)
+{
+	const SampleType value = (s16)DSPData->EFREG[index];
+	const u32 efsdl = (volume >> 8) & 0xf;
+	// Level 0 is mute
+	if (value != 0 && efsdl != 0)
+		VolumePan(value, efsdl, volume & 0x1f, mixl, mixr);
+}
+
+static bool isMuted()
+{
+#ifdef LIBRETRO
+	return settings.aica.muteAudio;
+#else
+	return settings.input.fastForwardMode || settings.aica.muteAudio;
+#endif
+}
+
+void processDeferred(const dsp::DeferredSample *samples, u32 count)
+{
+	s16 output[64 * 2];
+	u32 outCount = 0;
+	for (; count != 0; count--, samples++)
+	{
+		memcpy(dsp::state.MIXS, samples->mixs, sizeof(dsp::state.MIXS));
+		DSPData->EXTS[0] = (s32)samples->exts[0];
+		DSPData->EXTS[1] = (s32)samples->exts[1];
+		dsp::runStep();
+
+		if (samples->mute)
+			continue;
+		SampleType mixl = samples->mixl;
+		SampleType mixr = samples->mixr;
+		for (int i = 0; i < 16; i++)
+			mixDspOutput(i, samples->outVol[i], mixl, mixr);
+		finalMix(OutputRegs{ samples->mvol }, samples->beep, mixl, mixr);
+		output[outCount * 2] = mixl;
+		output[outCount * 2 + 1] = mixr;
+		if (++outCount == std::size(output) / 2)
+		{
+			WriteSamples(output, outCount);
+			outCount = 0;
+		}
+	}
+	if (outCount != 0)
+		WriteSamples(output, outCount);
+}
+
 void AICA_Sample()
 {
 	SampleType mixl,mixr;
 	mixl = 0;
 	mixr = 0;
-	memset(dsp::state.MIXS, 0, sizeof(dsp::state.MIXS));
+	memset(dspMixs, 0, sizeof(dspMixs));
 
 	ChannelEx::StepAll(mixl,mixr);
 	
@@ -1591,9 +1687,32 @@ void AICA_Sample()
 	//Add CDDA / DSP effect(s)
 
 	//CDDA
-	VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
-	VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	if ((EXTS0L | EXTS0R) != 0)
+	{
+		VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
+		VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	}
 
+	// GGPO tracks the modified aica ram pages and rolls them back
+	if (config::DSPEnabled && config::ThreadedDSP && !config::GGPOEnable && dsp::prepare())
+	{
+		dsp::DeferredSample& sample = dsp::nextSample();
+		memcpy(sample.mixs, dspMixs, sizeof(dspMixs));
+		for (int i = 0; i < 16; i++)
+			sample.outVol[i] = *(const u32 *)&dsp_out_vol[i];
+		sample.mixl = mixl;
+		sample.mixr = mixr;
+		sample.exts[0] = EXTS0L;
+		sample.exts[1] = EXTS0R;
+		sample.mvol = OutputRegs::read();
+		sample.mute = isMuted();
+		sample.beep = !sample.mute && config::VmuSound ? beep.getSample() : 0;
+		dsp::commit();
+		return;
+	}
+	dsp::sync();
+
+	memcpy(dsp::state.MIXS, dspMixs, sizeof(dspMixs));
 	DSPData->EXTS[0] = EXTS0L;
 	DSPData->EXTS[1] = EXTS0R;
 
@@ -1602,51 +1721,13 @@ void AICA_Sample()
 		dsp::step();
 
 		for (int i = 0; i < 16; i++)
-			VolumePan(*(s16*)&DSPData->EFREG[i], dsp_out_vol[i].EFSDL, dsp_out_vol[i].EFPAN, mixl, mixr);
+			mixDspOutput(i, *(const u32 *)&dsp_out_vol[i], mixl, mixr);
 	}
 
-#ifdef LIBRETRO
-	if (settings.aica.muteAudio)
-#else
-	if (settings.input.fastForwardMode || settings.aica.muteAudio)
-#endif
+	if (isMuted())
 		return;
 
-	if (config::VmuSound)
-	{
-		SampleType b = beep.getSample();
-		mixl += b;
-		mixr += b;
-	}
-
-	// Mono
-	if (CommonData->Mono)
-		mixl = mixr = FPs(mixl + mixr, 1);
-	
-	//MVOL !
-	//we want to make sure mix* is *At least* 23 bits wide here, so 64 bit mul !
-	u32 mvol = CommonData->MVOL;
-	s32 val = volume_lut[mvol];
-	mixl = (s32)FPMul<s64>(mixl, val, 15);
-	mixr = (s32)FPMul<s64>(mixr, val, 15);
-
-	if (CommonData->DAC18B)
-	{
-		//If 18 bit output , make it 16b :p
-		mixl = FPs(mixl, 2);
-		mixr = FPs(mixr, 2);
-	}
-
-	//Sample is ready ! clip/saturate and store :}
-
-#ifdef CLIP_WARN
-	if ((s16)mixl != mixl || (s16)mixr != mixr)
-		printf("Clipped mixl %d mixr %d\n", mixl, mixr);
-#endif
-
-	mixl = std::clamp(mixl, -32768, 32767);
-	mixr = std::clamp(mixr, -32768, 32767);
-
+	finalMix(OutputRegs{ OutputRegs::read() }, config::VmuSound ? beep.getSample() : 0, mixl, mixr);
 	WriteSample(mixr, mixl);
 }
 

@@ -209,10 +209,8 @@ void retro_audio_upload(void)
 	}
 }
 
-void WriteSample(s16 r, s16 l)
+static void writeSample(s16 r, s16 l)
 {
-	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
-
 	if (drop_samples)
 		return;
 
@@ -229,6 +227,19 @@ void WriteSample(s16 r, s16 l)
 
 	audio_buffer[audio_buffer_idx++] = l;
 	audio_buffer[audio_buffer_idx++] = r;
+}
+
+void WriteSample(s16 r, s16 l)
+{
+	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
+	writeSample(r, l);
+}
+
+void WriteSamples(const s16 *samples, u32 count)
+{
+	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
+	for (; count != 0; count--, samples += 2)
+		writeSample(samples[1], samples[0]);
 }
 
 void InitAudio()
