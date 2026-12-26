@@ -27,19 +27,29 @@ struct sched_list
 	void *arg;
 	int tag;
 	int start;
-	int end;
 };
 
 static u64 sh4_sched_ffb;
 static std::vector<sched_list> sch_list;
-static int sh4_sched_next_id = -1;
+// End time of each callback or -1 if not scheduled. Kept together since they are all scanned by every tick.
+constexpr size_t MAX_CALLBACKS = 32;
+struct EndTimes
+{
+	alignas(16) int v[MAX_CALLBACKS];
+	EndTimes() { std::fill(std::begin(v), std::end(v), -1); }
+	int& operator[](size_t i) { return v[i]; }
+};
+static EndTimes sch_end;
+static bool sh4_sched_pending;
+static bool sh4_sched_ticking;
 
 static u32 sh4_sched_now();
 
-static u32 sh4_sched_remaining(const sched_list& sched, u32 reference)
+static u32 sh4_sched_remaining(int id, u32 reference)
 {
-	if (sched.end != -1)
-		return sched.end - reference;
+	const int end = sch_end[id];
+	if (end != -1)
+		return end - reference;
 	else
 		return -1;
 }
@@ -47,23 +57,21 @@ static u32 sh4_sched_remaining(const sched_list& sched, u32 reference)
 void sh4_sched_ffts()
 {
 	u32 diff = -1;
-	int slot = -1;
 
-	u32 now = sh4_sched_now();
-	for (const sched_list& sched : sch_list)
+	const u32 now = sh4_sched_now();
+	// Unused entries are never scheduled: use whole vectors
+	const size_t count = std::min((sch_list.size() + 3) & ~(size_t)3, MAX_CALLBACKS);
+	for (size_t i = 0; i < count; i++)
 	{
-		u32 remaining = sh4_sched_remaining(sched, now);
-		if (remaining < diff)
-		{
-			slot = &sched - &sch_list[0];
-			diff = remaining;
-		}
+		const u32 end = sch_end.v[i];
+		const u32 remaining = end == (u32)-1 ? (u32)-1 : end - now;
+		diff = std::min(diff, remaining);
 	}
 
 	sh4_sched_ffb -= Sh4cntx.sh4_sched_next;
 
-	sh4_sched_next_id = slot;
-	if (slot != -1)
+	sh4_sched_pending = diff != (u32)-1;
+	if (sh4_sched_pending)
 		Sh4cntx.sh4_sched_next = diff;
 	else
 		Sh4cntx.sh4_sched_next = SH4_MAIN_CLOCK;
@@ -73,14 +81,17 @@ void sh4_sched_ffts()
 
 int sh4_sched_register(int tag, sh4_sched_callback* ssc, void *arg)
 {
-	sched_list t{ ssc, arg, tag, -1, -1};
+	sched_list t{ ssc, arg, tag, -1 };
 	for (sched_list& sched : sch_list)
 		if (sched.cb == nullptr)
 		{
 			sched = t;
+			sch_end[&sched - &sch_list[0]] = -1;
 			return &sched - &sch_list[0];
 		}
 
+	verify(sch_list.size() < MAX_CALLBACKS);
+	sch_end[sch_list.size()] = -1;
 	sch_list.push_back(t);
 
 	return sch_list.size() - 1;
@@ -91,13 +102,11 @@ void sh4_sched_unregister(int id)
 	if (id == -1)
 		return;
 	verify(id < (int)sch_list.size());
+	sch_end[id] = -1;
 	if (id == (int)sch_list.size() - 1)
 		sch_list.resize(sch_list.size() - 1);
 	else
-	{
 		sch_list[id].cb = nullptr;
-		sch_list[id].end = -1;
-	}
 	sh4_sched_ffts();
 }
 
@@ -124,29 +133,30 @@ void sh4_sched_request(int id, int cycles)
 	sched_list& sched = sch_list[id];
 	sched.start = sh4_sched_now();
 
-	if (cycles == -1)
+	int end = -1;
+	if (cycles != -1)
 	{
-		sched.end = -1;
+		end = sched.start + cycles;
+		if (end == -1)
+			end++;
 	}
-	else
-	{
-		sched.end = sched.start + cycles;
-		if (sched.end == -1)
-			sched.end++;
-	}
+	sch_end[id] = end;
 
-	sh4_sched_ffts();
+	// Otherwise done at the end of the tick. The current time doesn't depend on it.
+	if (!sh4_sched_ticking)
+		sh4_sched_ffts();
 }
 
 bool sh4_sched_is_scheduled(int id)
 {
-	return sch_list[id].end != -1;
+	return sch_end[id] != -1;
 }
 
 /* Returns how much time has passed for this callback */
-static int sh4_sched_elapsed(sched_list& sched)
+static int sh4_sched_elapsed(int id)
 {
-	if (sched.end != -1)
+	sched_list& sched = sch_list[id];
+	if (sch_end[id] != -1)
 	{
 		int rv = sh4_sched_now() - sched.start;
 		sched.start = sh4_sched_now();
@@ -156,17 +166,18 @@ static int sh4_sched_elapsed(sched_list& sched)
 		return -1;
 }
 
-static void handle_cb(sched_list& sched)
+static void handle_cb(int id)
 {
-	int remain = sched.end - sched.start;
-	int elapsd = sh4_sched_elapsed(sched);
+	const sched_list& sched = sch_list[id];
+	int remain = sch_end[id] - sched.start;
+	int elapsd = sh4_sched_elapsed(id);
 	int jitter = elapsd - remain;
 
-	sched.end = -1;
+	sch_end[id] = -1;
 	int re_sch = sched.cb(sched.tag, remain, jitter, sched.arg);
 
 	if (re_sch > 0)
-		sh4_sched_request(&sched - &sch_list[0], std::max(0, re_sch - jitter));
+		sh4_sched_request(id, std::max(0, re_sch - jitter));
 }
 
 void sh4_sched_tick(int cycles)
@@ -174,17 +185,26 @@ void sh4_sched_tick(int cycles)
 	if (Sh4cntx.sh4_sched_next >= 0)
 		return;
 
-	u32 fztime = sh4_sched_now() - cycles;
-	if (sh4_sched_next_id != -1)
+	// Look for the next callback only once, when done or if a callback throws
+	struct Ticking
 	{
-		for (sched_list& sched : sch_list)
+		Ticking() { sh4_sched_ticking = true; }
+		~Ticking() {
+			sh4_sched_ticking = false;
+			sh4_sched_ffts();
+		}
+	} ticking;
+
+	u32 fztime = sh4_sched_now() - cycles;
+	if (sh4_sched_pending)
+	{
+		for (size_t id = 0; id < sch_list.size(); id++)
 		{
-			int remaining = sh4_sched_remaining(sched, fztime);
+			int remaining = sh4_sched_remaining(id, fztime);
 			if (remaining >= 0 && remaining <= cycles)
-				handle_cb(sched);
+				handle_cb(id);
 		}
 	}
-	sh4_sched_ffts();
 }
 
 void sh4_sched_reset(bool hard)
@@ -192,9 +212,10 @@ void sh4_sched_reset(bool hard)
 	if (hard)
 	{
 		sh4_sched_ffb = 0;
-		sh4_sched_next_id = -1;
+		sh4_sched_pending = false;
 		for (sched_list& sched : sch_list)
-			sched.start = sched.end = -1;
+			sched.start = -1;
+		sch_end = {};
 		Sh4cntx.sh4_sched_next = 0;
 	}
 }
@@ -203,14 +224,14 @@ void sh4_sched_serialize(Serializer& ser, int id)
 {
 	ser << sch_list[id].tag;
 	ser << sch_list[id].start;
-	ser << sch_list[id].end;
+	ser << sch_end[id];
 }
 
 void sh4_sched_deserialize(Deserializer& deser, int id)
 {
 	deser >> sch_list[id].tag;
 	deser >> sch_list[id].start;
-	deser >> sch_list[id].end;
+	deser >> sch_end[id];
 }
 
 // FIXME modules should save their scheduling data so that it doesn't depend on their scheduler id
