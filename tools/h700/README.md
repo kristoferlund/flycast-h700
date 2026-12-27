@@ -14,13 +14,16 @@ Anbernic RG40XX V, Sonic Adventure (USA), 640x480, per-triangle sorting, DSP on.
 | Second scene | 98% | 267% |
 | 82 s from power on, with Vblank Pacing | – | 168% on average |
 
-Only this game was tested on the device. In the 82 s run, 4 seconds are below 100% while the console starts, and 1 when the game
+The results of other games are in the [main README](../../README.md). In the 82 s run, 4 seconds are below 100% while the console starts, and 1 when the game
 restarts itself: all the code must be compiled again.
 
 ## What changed
 
 - **SH4 recompiler:** 4 GB guest address space with one instruction per access, code scheduled for in-order cores, idle loops
   skipped with exact timing, no code checks for pages that also hold data, shorter block exits.
+- **Windows CE games:** each address space has a 4 GB view of the guest memory, whose pages are mapped at the first access. The
+  ARM7 and the mixer run on a worker thread in batches of 32 samples. A build with `-DAICA_THREAD_TEST` does the same work without
+  the thread: picture and sound must be the same. `FLYCAST_NO_VIEWS=1` turns the views and the thread off.
 - **Threads:** the AICA DSP and the display list parser have their own threads (`Threaded DSP`, `Threaded Parsing`).
 - **OpenGL ES:** smaller vertices, 16-bit indices, buffers that never wait for the GPU, translucent triangles with the same state
   drawn together when that can't change the picture.

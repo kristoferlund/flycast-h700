@@ -12,8 +12,18 @@ Speed on an Anbernic RG40XX V in Sonic Adventure, where 100% is the speed of a r
 | Station Square at night, the heaviest scene found | 59% | **133%** |
 | Second scene | 98% | **267%** |
 
+Other games, in one gameplay scene each unless noted:
+
+| Game | This fork, version 1.1 | This branch |
+|---|---|---|
+| Sega Rally 2 (Windows CE), two race scenes | 32% | **124% and 132%** |
+| Tony Hawk's Pro Skater 2 | 40% | **121%** |
+| Test Drive Le Mans, 20 cars | 113% | **116%** |
+| NBA 2K1, match | 41% | 41%, too slow to play |
+
 There is no frame skipping, lower resolution or changed clock speed. In a 3,000-frame comparison with threaded rendering off, picture and
-sound were the same as upstream at every checkpoint. Sonic Adventure is the only game tested so far.
+sound were the same as upstream at every checkpoint. The other games, with Street Fighter III and Soulcalibur, had the same picture and sound as version 1.1
+in shorter comparisons, except for the sound timing of Sega Rally 2: see the next table.
 
 | Change | Helps on |
 |---|---|
@@ -21,6 +31,8 @@ sound were the same as upstream at every checkpoint. Sonic Adventure is the only
 | **Instruction scheduling** for processors that run instructions in order | 64-bit ARM, mostly Cortex-A53, A55 and A35 |
 | **Idle loops skipped** up to the next event, with exact timing | 64-bit ARM |
 | **Full 4 GB address space mapped**, and fewer checks for code that changes itself | 64-bit ARM Linux, not Android |
+| **Windows CE games:** the host's memory hardware translates the addresses of the game, blocks of code are linked, and the sound hardware runs on another core. Its interrupt can be up to 1.5 ms late, always by the same time | 64-bit ARM Linux with 4 KB pages |
+| **Render to texture:** only the part that the game uses is copied back | Any device with OpenGL, in games that need this copy |
 | **Faster sound:** cheaper code for the DSP and the ARM7 | 64-bit ARM |
 | **More threads:** the sound DSP and the display list parser run on other cores | Any processor with several cores; the parser needs the OpenGL renderer |
 | **Less work for the graphics driver:** smaller vertices and indices, no waiting for the GPU when buffers are updated | OpenGL 3 and OpenGL ES 3, found on the Mali-G31 with Panfrost |
