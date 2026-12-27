@@ -275,10 +275,15 @@ DynarecCodeEntryPtr DYNACALL rdv_BlockCheckFail(u32 addr)
 DynarecCodeEntryPtr DYNACALL rdv_MmuDispatch(u32 pc)
 {
 	Sh4cntx.pc = pc;
+	if (void *known = mmuFastFindJump(pc))
+		return (DynarecCodeEntryPtr)known;
 	while (true)
 	{
 		// These may raise an exception and change pc
 		DynarecCodeEntryPtr code = bm_GetCodeByVAddr(Sh4cntx.pc);
+		// Windows CE system calls jump to an odd address
+		if (Sh4cntx.pc != pc && mmuFastFindJump(Sh4cntx.pc) == (void *)code)
+			return code;
 		if (code == ngen_FailedToFindBlock)
 		{
 			if (compilePC(0) == nullptr)

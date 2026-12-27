@@ -42,6 +42,8 @@ void mmuFastFlushJumps();
 // The ASID has changed
 void mmuFastSwitchAsid();
 void mmuFastAddJump(u32 vaddr, void *code);
+// Code at a virtual address if it's known in the current address space, or null
+void *mmuFastFindJump(u32 vaddr);
 // Remove a single block
 void mmuFastRemoveJump(u32 vaddr, void *code);
 void mmuFastAddPage(u32 vaddr, u32 paddr);

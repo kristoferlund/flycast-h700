@@ -348,6 +348,12 @@ static struct {
 	bool jumps = true;	// has jumps
 } mmuViews[addrspace::ViewCount];
 static bool sqUsed = true;
+// Blocks replaced by others in the jump tables
+static MmuFastTables::Jump victims[addrspace::ViewCount][1 << 12];
+
+static MmuFastTables::Jump& getVictim(u32 view, u32 vaddr) {
+	return victims[view][((vaddr >> 1) * 0x9E3779B1u) >> 20];
+}
 
 static MmuFastTables::Jump *getJumps(u32 view) {
 	return (MmuFastTables::Jump *)(addrspace::getView(view) - addrspace::ViewJumpOffset);
@@ -358,6 +364,7 @@ static void flushJumpTable(u32 i)
 	if (mmuViews[i].jumps)
 	{
 		std::fill_n(getJumps(i), MmuFastTables::JumpCount, NoJump);
+		std::fill_n(victims[i], std::size(victims[i]), NoJump);
 		mmuViews[i].jumps = false;
 	}
 }
@@ -441,6 +448,9 @@ void mmuFastRemoveJump(u32 vaddr, void *code)
 		auto& jump = getJumps(i)[MmuFastTables::jumpIndex(vaddr)];
 		if (mmuViews[i].jumps && jump.code == code)
 			jump = NoJump;
+		auto& victim = getVictim(i, vaddr);
+		if (victim.code == code)
+			victim = NoJump;
 	}
 }
 
@@ -448,8 +458,28 @@ void mmuFastAddJump(u32 vaddr, void *code)
 {
 	// The WinCE hack also changes the ASID register
 	selectView();
-	getJumps(currentView())[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
-	mmuViews[currentView()].jumps = true;
+	const u32 view = currentView();
+	auto& jump = getJumps(view)[MmuFastTables::jumpIndex(vaddr)];
+	if (jump.code != nullptr && jump.vaddr != vaddr)
+		getVictim(view, (u32)jump.vaddr) = jump;
+	jump = { vaddr, code };
+	mmuViews[view].jumps = true;
+}
+
+void *mmuFastFindJump(u32 vaddr)
+{
+	selectView();
+	const u32 view = currentView();
+	if (!mmuViews[view].jumps)
+		return nullptr;
+	const auto& jump = getJumps(view)[MmuFastTables::jumpIndex(vaddr)];
+	if (jump.vaddr == vaddr)
+		return jump.code;
+	const auto victim = getVictim(view, vaddr);
+	if (victim.vaddr != vaddr || victim.code == nullptr)
+		return nullptr;
+	mmuFastAddJump(vaddr, victim.code);
+	return victim.code;
 }
 
 void mmuFastAddPage(u32 vaddr, u32 paddr)
