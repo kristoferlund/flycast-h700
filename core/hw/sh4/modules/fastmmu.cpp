@@ -347,7 +347,8 @@ static struct {
 	int asid = -1;		// -1: empty
 	bool jumps = true;	// has jumps
 } mmuViews[addrspace::ViewCount];
-static bool sqUsed = true;
+// Entries of mmuFast.sq in use. There are few of them and the ASID changes often.
+static std::vector<u32> sqUsed;
 // Blocks replaced by others in the jump tables
 static MmuFastTables::Jump victims[addrspace::ViewCount][1 << 12];
 
@@ -387,11 +388,9 @@ static void selectView()
 
 static void flushSq()
 {
-	if (sqUsed)
-	{
-		memset(mmuFast.sq, 0, sizeof(mmuFast.sq));
-		sqUsed = false;
-	}
+	for (u32 i : sqUsed)
+		mmuFast.sq[i] = 0;
+	sqUsed.clear();
 }
 
 void mmuFastInit()
@@ -490,7 +489,9 @@ void mmuFastAddPage(u32 vaddr, u32 paddr)
 
 void mmuFastAddSq(u32 vaddr, u32 paddr)
 {
-	mmuFast.sq[(vaddr >> 12) % std::size(mmuFast.sq)] = (paddr & ~0xfff) | 1;
-	sqUsed = true;
+	const u32 i = (vaddr >> 12) % std::size(mmuFast.sq);
+	if (mmuFast.sq[i] == 0)
+		sqUsed.push_back(i);
+	mmuFast.sq[i] = (paddr & ~0xfff) | 1;
 }
 #endif 	// FAST_MMU
