@@ -23,6 +23,33 @@ public:
 	Arm64Scheduler(u32 guestStateStart, u32 guestStateEnd, u32 cyclesReg)
 		: stateStart(guestStateStart), stateEnd(guestStateEnd), handlerReads(gpr(cyclesReg)) {}
 
+	// An access to guest memory when the mmu is on:
+	//   cbz xP, <miss>
+	//   ldr/str rV, [xP, wA, uxtw]		or	add xP, xP, wA, uxtw; ldp/stp s1, s2, [xP]
+	// The code at <miss> returns after the cbz. It keeps the registers in mmuKept.
+	struct MmuAccess
+	{
+		u32 index;		// position of the cbz, updated by run()
+		u32 length;
+		u64 unsaved;	// allocated registers that <miss> writes to the context
+	};
+	static constexpr u64 MmuKept = 0xEE7;	// x0-x2, x5-x7, x9-x11
+
+	static u64 regMask(u32 reg, bool isFloat) {
+		return isFloat ? fpr(reg) : gpr(reg);
+	}
+
+	void run(u32 *start, u32 *end, std::vector<MmuAccess>& accesses)
+	{
+		mmuAccesses = &accesses;
+		codeStart = start;
+		newIndices.clear();
+		run(start, end);
+		for (const auto& [access, index] : newIndices)
+			accesses[access].index = index;
+		mmuAccesses = nullptr;
+	}
+
 	// Reorder the instructions in [start, end)
 	void run(u32 *start, u32 *end)
 	{
@@ -56,6 +83,30 @@ public:
 				continue;
 			}
 			Node node;
+			if (mmuAccesses != nullptr)
+			{
+				const int access = findMmuAccess(i);
+				if (access >= 0)
+				{
+					decodeMmuAccess(start + i, access, node);
+					node.reads |= handlerReads;
+					nodes.push_back(node);
+					i += node.length;
+					continue;
+				}
+				if ((start[i] & 0xFFE0FC00) == 0xF8607800 && ((start[i] >> 5) & 31) == 27)
+				{
+					// ldr xP, [x27, xN, lsl #3]
+					node.code[0] = start[i];
+					node.unit = Memory;
+					node.address = node.reads = gpr((start[i] >> 16) & 31) | gpr(27);
+					node.writes = gpr(start[i] & 31);
+					node.latency = 3;
+					nodes.push_back(node);
+					i++;
+					continue;
+				}
+			}
 			if (i + 1 < count && !target[i + 1] && decodeGuestPair(start + i, node))
 			{
 				node.reads |= handlerReads;
@@ -88,7 +139,8 @@ private:
 
 	struct Node
 	{
-		u32 code[2] {};
+		u32 code[3] {};
+		int mmuAccess = -1;
 		u8 length = 1;
 		Unit unit = Alu;
 		MemType mem = None;
@@ -160,6 +212,47 @@ private:
 		n.clobbers = Scratch;
 		n.writesFlags = true;
 		return true;
+	}
+
+	int findMmuAccess(size_t index) const
+	{
+		for (size_t i = 0; i < mmuAccesses->size(); i++)
+			if ((*mmuAccesses)[i].index == index)
+				return (int)i;
+		return -1;
+	}
+
+	void decodeMmuAccess(const u32 *code, int index, Node& n) const
+	{
+		const MmuAccess& access = (*mmuAccesses)[index];
+		n.mmuAccess = index;
+		n.length = (u8)access.length;
+		for (u32 i = 0; i < access.length; i++)
+			n.code[i] = code[i];
+		n.unit = Memory;
+		n.mem = Guest;
+		const u32 page = code[0] & 31;
+		const u32 op = code[access.length - 1];
+		n.address = gpr(page) | gpr((code[1] >> 16) & 31);
+		n.reads = n.address | access.unsaved;
+		u64 data;
+		if (access.length == 3)
+		{
+			n.store = (op & 0x00400000) == 0;
+			data = fpr(op & 31) | fpr((op >> 10) & 31);
+			n.latency = 5;
+			n.clobbers = gpr(page);
+		}
+		else
+		{
+			const bool vector = (op >> 26) & 1;
+			n.store = ((op >> 22) & 3) == 0;
+			data = vector ? fpr(op & 31) : gpr(op & 31);
+			n.latency = vector ? 4 : 3;
+		}
+		(n.store ? n.reads : n.writes) |= data;
+		n.clobbers |= Scratch & ~MmuKept;
+		n.writesFlags = true;
 	}
 
 	// Returns false if unknown
@@ -462,6 +555,9 @@ private:
 			return true;
 		if (a.mem == Context && b.mem == Context)
 			return (a.store || b.store) && a.offset < b.offset + b.size && b.offset < a.offset + a.size;
+		if (mmuAccesses != nullptr && ((a.mem == Guest && b.mem == Context && b.store) || (a.mem == Context && a.store && b.mem == Guest)))
+			// The context must be as expected if there's an exception
+			return true;
 		if (a.mem == Guest && b.mem == Context)
 			return b.offset < stateStart || b.offset + b.size > stateEnd;
 		if (a.mem == Context && b.mem == Guest)
@@ -502,7 +598,17 @@ private:
 	void schedule(u32 *out)
 	{
 		const int count = (int)nodes.size();
-		if (count > 2)
+		if (count <= 2)
+		{
+			// Same order
+			u32 *p = out;
+			for (const Node& n : nodes)
+			{
+				moved(n, p);
+				p += n.length;
+			}
+		}
+		else
 		{
 			for (int i = count - 1; i >= 0; i--)
 			{
@@ -542,6 +648,7 @@ private:
 					const Node& n = nodes[best];
 					done[best] = true;
 					left--;
+					moved(n, out);
 					for (int k = 0; k < n.length; k++)
 						*out++ = n.code[k];
 					memoryUsed |= n.unit == Memory;
@@ -560,6 +667,15 @@ private:
 		nodes.clear();
 	}
 
+	void moved(const Node& n, const u32 *to)
+	{
+		if (n.mmuAccess >= 0)
+			newIndices.emplace_back(n.mmuAccess, (u32)(to - codeStart));
+	}
+
+	std::vector<MmuAccess> *mmuAccesses = nullptr;
+	const u32 *codeStart = nullptr;
+	std::vector<std::pair<int, u32>> newIndices;
 	const u32 stateStart;
 	const u32 stateEnd;
 	const u64 handlerReads;

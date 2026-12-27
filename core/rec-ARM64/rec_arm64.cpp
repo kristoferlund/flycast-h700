@@ -105,6 +105,7 @@ static DynaCode *exitBlockBranchStub;
 static DynaCode *exitBlockNextStub;
 static DynaCode *mmuJumpStub;
 static DynaCode *mmuMissStub;
+static DynaCode *mmuSaveStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
 
@@ -127,18 +128,21 @@ enum DirectAccess { DA_Read8, DA_Read16, DA_Read32, DA_ReadF, DA_Write8, DA_Writ
 static DynaCode *trackedStub[3][STUB_GREGS + 1][STUB_GREGS + 1];	// size 1, 2, 4. The value can also be in w1
 static DynaCode *trackedStubF[STUB_GREGS + 1][STUB_FREGS];
 static DynaCode *directStub[DA_Count][STUB_GREGS + 1][STUB_GREGS];
+// Same with the mmu. The address is in w0, w5-w7 or w19-w26, the value can also be in w2.
+static constexpr int MMU_ADDRS = 4 + STUB_GREGS;
+static DynaCode *mmuStub[DA_Count][MMU_ADDRS][STUB_GREGS + 1];
 static DynaCode *sqStubF[STUB_FREGS];
 static DynaCode *sqStub64[STUB_FREGS][STUB_FREGS];
-// Same with the mmu. The host address is in x1
+// Same with the mmu. The virtual address is in w12
 static DynaCode *mmuReadStub64[STUB_FREGS][STUB_FREGS];
 static DynaCode *mmuWriteStub64[STUB_FREGS][STUB_FREGS];
 
 // Additional stack slots after the saved registers
-static constexpr int FRAME_SIZE = 192;
+static constexpr int FRAME_SIZE = 272;
 static constexpr int FRAME_LR = 160;
 static constexpr int FRAME_FPCB = 168;
 static constexpr int FRAME_CONTEXT = 176;
-static constexpr int FRAME_ADDRESS = 184;
+static constexpr int FRAME_SCRATCH = 192;	// 9 registers
 
 // With the mmu and a full address space, x27 points to the tables in mmuFast. Otherwise to the 32-bit table
 static inline bool fastMmu() {
@@ -1129,6 +1133,9 @@ public:
 		}
 
 		FinalizeCode();
+		if (optimise && fastMmu())
+			ScheduleMmuBlock(prologueOffset, block->relink_offset);
+		mmuMisses.clear();
 		if (optimise && !mmu_enabled() && addrspace::virtmemEnabled() && addrspace::fullSpace)
 			ScheduleBlock(prologueOffset, block->relink_offset);
 		Finalize();
@@ -1143,6 +1150,36 @@ public:
 	void LoadCycles()
 	{
 		Ldr(CYCLES_REG, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+	}
+
+	void ScheduleMmuBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd)
+	{
+		// The body starts after the tbnz
+		const u32 bodyStart = (u32)prologueOffset / 4 + 1;
+		u32 *code = GetBuffer()->GetOffsetAddress<u32 *>(0);
+		std::vector<Arm64Scheduler::MmuAccess> accesses;
+		std::vector<const MmuMiss *> misses;
+		for (const MmuMiss& miss : mmuMisses)
+		{
+			if (miss.length == 0)
+				continue;
+			u64 unsaved = 0;
+			for (const auto& [reg, hostReg] : miss.unsaved)
+				unsaved |= Arm64Scheduler::regMask(hostReg, reg >= reg_fr_0 && reg <= reg_xf_15);
+			accesses.push_back({ miss.index - bodyStart, miss.length, unsaved });
+			misses.push_back(&miss);
+		}
+		Arm64Scheduler scheduler(offsetof(Sh4Context, xf), offsetof(Sh4Context, fpscr), CYCLES_REG.GetCode());
+		scheduler.run(code + bodyStart, code + bodyEnd / 4, accesses);
+		for (size_t i = 0; i < accesses.size(); i++)
+		{
+			// Fix the branches to and from the code out of line
+			const u32 index = accesses[i].index + bodyStart;
+			const s32 toMiss = (s32)misses[i]->missIndex - (s32)index;
+			code[index] = (code[index] & 0xFF00001F) | ((toMiss & 0x7FFFF) << 5);
+			const s32 back = (s32)(index + 1) - (s32)misses[i]->returnIndex;
+			code[misses[i]->returnIndex] = 0x14000000 | (back & 0x03FFFFFF);
+		}
 	}
 
 	void ScheduleBlock(ptrdiff_t prologueOffset, ptrdiff_t bodyEnd)
@@ -1824,14 +1861,16 @@ public:
 			B(&no_update);
 
 			// Unknown page. w0: address, w1: write, w2: pc
-			// Returns the host address of the page in x1, keeps w0
+			// Returns the host address of the page in x12. The kept registers are saved by the caller.
 			mmuMissStub = GetCursorAddress<DynaCode *>();
 			Str(x30, MemOperand(sp, FRAME_LR));
-			Str(w0, MemOperand(sp, FRAME_ADDRESS));
 			GenCallRuntime(mmuFindPage);
-			Mov(x1, x0);
-			Ldr(w0, MemOperand(sp, FRAME_ADDRESS));
+			Mov(x12, x0);
+			GenRestoreScratch();
 			Ldr(x30, MemOperand(sp, FRAME_LR));
+			Ret();
+			mmuSaveStub = GetCursorAddress<DynaCode *>();
+			GenSaveScratch();
 			Ret();
 		}
 
@@ -1952,18 +1991,35 @@ public:
 				if (fastMmu())
 				{
 					mmuReadStub64[i][j] = GetCursorAddress<DynaCode *>();
-					GenPhysicalAddress(x1);
-					GenBranch(readStub64[i][j]);
+					GenMmuStubStart(w12);
+					GenCallRuntime(addrspace::read64);
+					Fmov(reg, w0);
+					Lsr(x0, x0, 32);
+					Fmov(reg2, w0);
+					GenMmuStubEnd();
 					mmuWriteStub64[i][j] = GetCursorAddress<DynaCode *>();
-					GenPhysicalAddress(x1);
-					GenBranch(sqStub64[i][j]);
+					GenStoreQueueTest(w12, [&]() {
+						Add(x13, x28, x13);
+						Stp(reg, reg2, MemOperand(x13));
+					});
+					GenMmuStubStart(w12);
+					Fmov(w1, reg);
+					Fmov(w2, reg2);
+					Orr(x1, x1, Operand(x2, LSL, 32));
+					GenCallRuntime(addrspace::write64);
+					GenMmuStubEnd();
 				}
 			}
 		}
 		if (!addrspace::fullSpace)
 			return;
+		if (fastMmu())
+		{
+			GenMmuStubs();
+			return;
+		}
 		static_assert(STUB_GREGS == STUB_FREGS);
-		for (int a = 0; a <= STUB_GREGS && !mmu_enabled(); a++)
+		for (int a = 0; a <= STUB_GREGS; a++)
 		{
 			const Register addr(a == 0 ? 0 : FIRST_GREG + a - 1, 32);
 			for (int size = 0; size < 3; size++)
@@ -2029,17 +2085,6 @@ public:
 						break;
 					}
 					directStub[access][a][v] = GetCursorAddress<DynaCode *>();
-					if (mmu_enabled())
-					{
-						Add(x0, x1, Operand(addr, UXTW));
-						GenPhysicalAddress(x0);
-						if (access == DA_Sq)
-							stub = sqStub[v];
-						else if (access == DA_SqF)
-							stub = sqStubF[v];
-						GenBranch(stub);
-						continue;
-					}
 					if (access == DA_Sq || access == DA_SqF)
 					{
 						Label notStoreQueue;
@@ -2058,6 +2103,97 @@ public:
 						Mov(w0, addr);
 					GenBranch(stub);
 				}
+	}
+
+	// Physical address in w0 of a virtual address in a known page. Saves the registers that must be kept.
+	void GenMmuStubStart(const Register& addr)
+	{
+		Str(x30, MemOperand(sp, FRAME_LR));
+		GenSaveScratch();
+		Lsr(w13, addr, 12);
+		Ldr(x13, MemOperand(x27, x13, LSL, 3));
+		Add(x13, x13, Operand(addr, UXTW));
+		GenPhysicalAddress(x13);
+	}
+	void GenMmuStubEnd()
+	{
+		GenRestoreScratch();
+		Ldr(x30, MemOperand(sp, FRAME_LR));
+		Ret();
+	}
+	// store is called with the offset of the store queue in x13
+	template<typename F>
+	void GenStoreQueueTest(const Register& addr, F store)
+	{
+		Label notStoreQueue;
+		Lsr(w13, addr, 26);
+		Cmp(w13, 0x38);
+		B(&notStoreQueue, ne);
+		And(x13, addr.X(), 0x3f);
+		store();
+		Ret();
+		Bind(&notStoreQueue);
+	}
+
+	void GenMmuStubs()
+	{
+		static const Register addrs[MMU_ADDRS] { w0, w5, w6, w7, w19, w20, w21, w22, w23, w24, w25, w26 };
+		for (int access = 0; access < DA_Count; access++)
+		{
+			if (access == DA_Sq || access == DA_SqF)
+				continue;
+			for (int a = 0; a < MMU_ADDRS; a++)
+				for (int v = 0; v <= STUB_GREGS; v++)
+				{
+					const bool isFloat = access == DA_ReadF || access == DA_WriteF;
+					if (v == STUB_GREGS && (isFloat || access < DA_Write8))
+						continue;
+					const Register value(v == STUB_GREGS ? 2 : FIRST_GREG + v, 32);
+					const VRegister fvalue(FIRST_FREG + v, 32);
+					mmuStub[access][a][v] = GetCursorAddress<DynaCode *>();
+					if (access == DA_Write32)
+						GenStoreQueueTest(addrs[a], [&]() { Str(value, MemOperand(x28, x13)); });
+					else if (access == DA_WriteF)
+						GenStoreQueueTest(addrs[a], [&]() { Str(fvalue, MemOperand(x28, x13)); });
+					GenMmuStubStart(addrs[a]);
+					switch (access)
+					{
+					case DA_Read8:
+						GenCallRuntime(addrspace::read8SX32);
+						Mov(value, w0);
+						break;
+					case DA_Read16:
+						GenCallRuntime(addrspace::read16SX32);
+						Mov(value, w0);
+						break;
+					case DA_Read32:
+						GenCallRuntime(addrspace::read32);
+						Mov(value, w0);
+						break;
+					case DA_ReadF:
+						GenCallRuntime(addrspace::read32);
+						Fmov(fvalue, w0);
+						break;
+					case DA_Write8:
+						Uxtb(w1, value);
+						GenCallRuntime(addrspace::write8);
+						break;
+					case DA_Write16:
+						Uxth(w1, value);
+						GenCallRuntime(addrspace::write16);
+						break;
+					case DA_Write32:
+						Mov(w1, value);
+						GenCallRuntime(addrspace::write32);
+						break;
+					case DA_WriteF:
+						Fmov(w1, fvalue);
+						GenCallRuntime(addrspace::write32);
+						break;
+					}
+					GenMmuStubEnd();
+				}
+		}
 	}
 
 	// Physical address in w0 of a host address
@@ -2147,6 +2283,12 @@ private:
 		u32 pc;
 		shil_param address;		// store queues only
 		std::vector<std::pair<Sh4RegType, u32>> unsaved;
+		int pageReg;
+		// For the scheduler: positions of the cbz, of the code out of line and of its last instruction
+		u32 index;
+		u32 length = 0;		// number of instructions to keep together
+		u32 missIndex;
+		u32 returnIndex;
 		Label miss;
 		Label done;
 	};
@@ -2171,6 +2313,7 @@ private:
 		for (MmuMiss& miss : mmuMisses)
 		{
 			Bind(&miss.miss);
+			miss.missIndex = (u32)GetBuffer()->GetCursorOffset() / 4;
 			for (const auto& [reg, hostReg] : miss.unsaved)
 			{
 				if (reg >= reg_fr_0 && reg <= reg_xf_15)
@@ -2192,32 +2335,142 @@ private:
 			}
 			else
 			{
+				GenCall(mmuSaveStub);
 				if (miss.addrReg != 0)
 					Mov(w0, Register(miss.addrReg, 32));
 				Mov(w1, miss.type == MmuMiss::Write);
 				Mov(w2, miss.pc);
 				GenCall(mmuMissStub);
+				Mov(Register(miss.pageReg, 64), x12);
 			}
+			miss.returnIndex = (u32)GetBuffer()->GetCursorOffset() / 4;
 			B(&miss.done);
 		}
-		mmuMisses.clear();
 	}
 
-	// Host address of the page minus the virtual address in x1
-	void GenMmuPage(const shil_opcode& op, const Register& addr, bool write)
+	// Registers used to compute the address of memory accesses. Several of them allow the scheduler to overlap the accesses.
+	// The handlers don't change them. See Arm64Scheduler::MmuKept
+	void GenSaveScratch()
+	{
+		Stp(x0, x1, MemOperand(sp, FRAME_SCRATCH));
+		Stp(x2, x5, MemOperand(sp, FRAME_SCRATCH + 16));
+		Stp(x6, x7, MemOperand(sp, FRAME_SCRATCH + 32));
+		Stp(x9, x10, MemOperand(sp, FRAME_SCRATCH + 48));
+		Str(x11, MemOperand(sp, FRAME_SCRATCH + 64));
+	}
+	void GenRestoreScratch()
+	{
+		Ldp(x0, x1, MemOperand(sp, FRAME_SCRATCH));
+		Ldp(x2, x5, MemOperand(sp, FRAME_SCRATCH + 16));
+		Ldp(x6, x7, MemOperand(sp, FRAME_SCRATCH + 32));
+		Ldp(x9, x10, MemOperand(sp, FRAME_SCRATCH + 48));
+		Ldr(x11, MemOperand(sp, FRAME_SCRATCH + 64));
+	}
+
+	const Register& nextAddressReg()
+	{
+		static const Register regs[] { w0, w5, w6, w7 };
+		return regs[addressRegIndex++ % std::size(regs)];
+	}
+	const Register& nextPageReg()
+	{
+		static const Register regs[] { x1, x9, x10, x11 };
+		return regs[pageRegIndex++ % std::size(regs)];
+	}
+	u32 addressRegIndex = 0;
+	u32 pageRegIndex = 0;
+
+	// Host address of the page minus the virtual address in page
+	void GenMmuPage(const shil_opcode& op, const Register& addr, bool write, const Register& page)
 	{
 		addMmuMiss(op, write ? MmuMiss::Write : MmuMiss::Read, addr.GetCode());
-		Lsr(w1, addr, 12);
-		Ldr(x1, MemOperand(x27, x1, LSL, 3));
-		Cbz(x1, &mmuMisses.back().miss);
-		Bind(&mmuMisses.back().done);
+		MmuMiss& miss = mmuMisses.back();
+		miss.pageReg = page.GetCode();
+		Lsr(page.W(), addr, 12);
+		Ldr(page, MemOperand(x27, page, LSL, 3));
+		miss.index = (u32)GetBuffer()->GetCursorOffset() / 4;
+		Cbz(page, &miss.miss);
+		Bind(&miss.done);
+	}
+
+	// Access through the page table. The value is in an allocated register, or in w2.
+	//   lsr wP, wA, #12
+	//   ldr xP, [x27, xP, lsl #3]
+	//   cbz xP, <miss>
+	//   ldr/str rV, [xP, wA, uxtw]		or	add xP, xP, wA, uxtw; ldp/stp s1, s2, [xP]
+	// If the access faults, rewriteMmu() turns the last line into:
+	//   bl <stub>						or	mov w12, wA; bl <stub>
+	bool GenMmuAccess(const shil_opcode& op)
+	{
+		const bool write = op.op == shop_writem;
+		const shil_param& prm = write ? op.rs2 : op.rd;
+		const bool immediate = write && prm.is_imm() && op.size <= 4;
+		if (op.size == 8)
+		{
+			if (!regalloc.IsAllocf(prm) || prm.count() != 2)
+				return false;
+		}
+		else if (!immediate && (op.size == 4 ? !regalloc.IsAllocAny(prm) : !regalloc.IsAllocg(prm)))
+			return false;
+
+		const Register& addr = op.rs3.is_null() && op.rs1.is_reg() && regalloc.IsAllocg(op.rs1) ? regalloc.MapRegister(op.rs1)
+				: GenMemAddr(op, &nextAddressReg());
+		if (immediate)
+			Mov(w2, prm._imm);
+		const Register& page = nextPageReg();
+		GenMmuPage(op, addr, write, page);
+		const MemOperand mem(page, addr, UXTW);
+		if (op.size == 8)
+		{
+			Add(page, page, Operand(addr, UXTW));
+			if (write)
+				Stp(regalloc.MapVRegister(prm, 0), regalloc.MapVRegister(prm, 1), MemOperand(page));
+			else
+				Ldp(regalloc.MapVRegister(prm, 0), regalloc.MapVRegister(prm, 1), MemOperand(page));
+			mmuMisses.back().length = 3;
+			return true;
+		}
+		mmuMisses.back().length = 2;
+		if (!immediate && regalloc.IsAllocf(prm))
+		{
+			if (write)
+				Str(regalloc.MapVRegister(prm), mem);
+			else
+				Ldr(regalloc.MapVRegister(prm), mem);
+			return true;
+		}
+		const Register& value = immediate ? w2 : regalloc.MapRegister(prm);
+		switch (op.size)
+		{
+		case 1:
+			if (write)
+				Strb(value, mem);
+			else
+				Ldrsb(value, mem);
+			break;
+		case 2:
+			if (write)
+				Strh(value, mem);
+			else
+				Ldrsh(value, mem);
+			break;
+		case 4:
+			if (write)
+				Str(value, mem);
+			else
+				Ldr(value, mem);
+			break;
+		default:
+			die("Invalid size");
+		}
+		return true;
 	}
 
 	void genMmuLookup(const shil_opcode& op, u32 write)
 	{
 		if (fastMmu())
 		{
-			GenMmuPage(op, w0, write);
+			GenMmuPage(op, w0, write, x1);
 			Add(x0, x1, Operand(w0, UXTW));
 			GenPhysicalAddress(x0);
 			return;
@@ -2418,7 +2671,9 @@ private:
 	//							  nop
 	bool GenReadMemoryDirect(const shil_opcode& op)
 	{
-		if ((mmu_enabled() && !fastMmu()) || !addrspace::virtmemEnabled())
+		if (fastMmu())
+			return GenMmuAccess(op);
+		if (mmu_enabled() || !addrspace::virtmemEnabled())
 			return false;
 		if (op.size == 8)
 		{
@@ -2431,14 +2686,8 @@ private:
 		const Register& addr = GenMemAddr(op);
 		// Without the region bits, unless the whole guest address space is mapped
 		MemOperand mem(x27, x1);
-		Register base = x27;
-		if (fastMmu())
-		{
-			GenMmuPage(op, addr, op.op == shop_writem);
-			base = x1;
-		}
 		if (addrspace::fullSpace)
-			mem = MemOperand(base, addr, UXTW);
+			mem = MemOperand(x27, addr, UXTW);
 		else
 			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
@@ -2457,7 +2706,7 @@ private:
 			break;
 		case 8:
 			if (addrspace::fullSpace)
-				Add(x1, base, Operand(addr, UXTW));
+				Add(x1, x27, Operand(addr, UXTW));
 			else
 				Add(x1, x27, x1);
 			Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
@@ -2470,7 +2719,9 @@ private:
 
 	bool GenWriteMemoryDirect(const shil_opcode& op)
 	{
-		if ((mmu_enabled() && !fastMmu()) || !addrspace::virtmemEnabled())
+		if (fastMmu())
+			return GenMmuAccess(op);
+		if (mmu_enabled() || !addrspace::virtmemEnabled())
 			return false;
 		if (op.size == 8)
 		{
@@ -2483,14 +2734,8 @@ private:
 		const Register& addr = GenMemAddr(op);
 		// Without the region bits, unless the whole guest address space is mapped
 		MemOperand mem(x27, x1);
-		Register base = x27;
-		if (fastMmu())
-		{
-			GenMmuPage(op, addr, op.op == shop_writem);
-			base = x1;
-		}
 		if (addrspace::fullSpace)
-			mem = MemOperand(base, addr, UXTW);
+			mem = MemOperand(x27, addr, UXTW);
 		else
 			Ubfx(x1, addr.X(), 0, 29);
 		switch (op.size)
@@ -2509,7 +2754,7 @@ private:
 			break;
 		case 8:
 			if (addrspace::fullSpace)
-				Add(x1, base, Operand(addr, UXTW));
+				Add(x1, x27, Operand(addr, UXTW));
 			else
 				Add(x1, x27, x1);
 			Stp(regalloc.MapVRegister(op.rs2, 0), regalloc.MapVRegister(op.rs2, 1), MemOperand(x1));
@@ -3129,21 +3374,57 @@ public:
 	}
 
 private:
-	// Rewrite the accesses to the host address in x1
+	// Rewrite the accesses generated by GenMmuAccess()
 	bool rewriteMmu(host_context_t &context, u32 *code_ptr, u32 armv8_op)
 	{
-		if ((armv8_op & 0x0020FFE0) == 0x00204820)
-			// ldr/str rV, [x1, wA, uxtw]
-			return rewriteFullSpace(context, code_ptr, armv8_op);
-		if ((armv8_op & 0xFFBF83E0) != 0x2D000020)
+		const int page = (armv8_op >> 5) & 31;
+		if (page != 1 && (page < 9 || page > 11))
 			return false;
-		// ldp/stp s1, s2, [x1]
+		if ((armv8_op & 0x0020FC00) == 0x00204800)
+			// ldr/str rV, [xP, wA, uxtw]
+			return rewriteMmuSingle(context, code_ptr, armv8_op);
+		if ((armv8_op & 0xFFBF8000) != 0x2D000000)
+			return false;
+		// add xP, xP, wA, uxtw
+		// ldp/stp s1, s2, [xP]
+		if ((code_ptr[-1] & 0xFFE0FFFF) != (0x8B204000u | (page << 5) | page))
+			return false;
 		const int r1 = (int)(armv8_op & 31) - FIRST_FREG;
 		const int r2 = (int)((armv8_op >> 10) & 31) - FIRST_FREG;
 		if (r1 < 0 || r1 >= STUB_FREGS || r2 < 0 || r2 >= STUB_FREGS || r1 == r2)
 			return false;
-		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr - 1);
+		assembler.Mov(w12, Register((code_ptr[-1] >> 16) & 31, 32));
 		assembler.GenCall((armv8_op & 0x00400000) ? mmuReadStub64[r1][r2] : mmuWriteStub64[r1][r2]);
+		assembler.Finalize(true);
+		context.pc = (uintptr_t)CC_RW2RX(code_ptr - 1);
+		return true;
+	}
+
+	bool rewriteMmuSingle(host_context_t &context, u32 *code_ptr, u32 armv8_op)
+	{
+		int access;
+		bool isFloat = false;
+		switch (armv8_op & 0xFFE00000)
+		{
+		case 0x38E00000: access = DA_Read8; break;		// ldrsb w
+		case 0x78E00000: access = DA_Read16; break;		// ldrsh w
+		case 0xB8600000: access = DA_Read32; break;		// ldr w
+		case 0xBC600000: access = DA_ReadF; isFloat = true; break;	// ldr s
+		case 0x38200000: access = DA_Write8; break;		// strb
+		case 0x78200000: access = DA_Write16; break;	// strh
+		case 0xB8200000: access = DA_Write32; break;	// str w
+		case 0xBC200000: access = DA_WriteF; isFloat = true; break;	// str s
+		default: return false;
+		}
+		const int rt = armv8_op & 31;
+		const int value = isFloat ? rt - FIRST_FREG : rt == 2 ? STUB_GREGS : rt - FIRST_GREG;
+		const int addrReg = (armv8_op >> 16) & 31;
+		const int addr = addrReg == 0 ? 0 : addrReg >= 5 && addrReg <= 7 ? addrReg - 4 : addrReg - FIRST_GREG + 4;
+		if (value < 0 || value > STUB_GREGS || addr < 0 || addr >= MMU_ADDRS || mmuStub[access][addr][value] == nullptr)
+			return false;
+		Arm64Assembler assembler(*sh4ctx, *codeBuffer, code_ptr);
+		assembler.GenCall(mmuStub[access][addr][value]);
 		assembler.Finalize(true);
 		context.pc = (uintptr_t)CC_RW2RX(code_ptr);
 		return true;
@@ -3171,7 +3452,6 @@ private:
 		const int addr = addrReg == 0 ? 0 : addrReg - FIRST_GREG + 1;
 		if (value < 0 || value >= STUB_GREGS || addr < 0 || addr > STUB_GREGS)
 			return false;
-		// With the mmu, the store queues are at the same virtual and physical addresses
 		if (((u32)context.x[addrReg] >> 26) == 0x38)
 		{
 			if (access == DA_Write32)

@@ -438,17 +438,32 @@ void bm_ResetCache()
 #ifdef FAST_MMU
 	mmuFastFlushJumps();
 #endif
+	const auto unlinkAll = []() {
+		for (const auto& it : blkmap)
+		{
+			const RuntimeBlockInfoPtr& block = it.second;
+			block->relink_data = 0;
+			block->pNextBlock = NULL;
+			block->pBranchBlock = NULL;
+			// Otherwise Discard() relinks them again
+			block->pre_refs.clear();
+			// needed for the transition to full mmu. Could perhaps limit it to the current block.
+			block->Relink();
+		}
+	};
+	// If the cpu is stopped, reset() generates the main loop, which may replace the code of these blocks:
+	// it depends on the mmu. Otherwise it's done later, and the blocks must know that the cpu is being stopped.
+	const bool running = Sh4cntx.CpuRunning;
+	if (!running)
+		unlinkAll();
 	sh4Dynarec->reset();
 	addrspace::bm_reset();
+	if (running)
+		unlinkAll();
 
 	for (const auto& it : blkmap)
 	{
 		RuntimeBlockInfoPtr block = it.second;
-		block->relink_data = 0;
-		block->pNextBlock = NULL;
-		block->pBranchBlock = NULL;
-		// needed for the transition to full mmu. Could perhaps limit it to the current block.
-		block->Relink();
 		// Avoid circular references
 		block->Discard();
 		del_blocks.push_back(block);
