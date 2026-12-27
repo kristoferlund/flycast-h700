@@ -125,6 +125,12 @@ static SampleType FPs(SampleType a, int bits) {
 	return a >> bits;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SGC_INLINE __attribute__((always_inline)) inline
+#else
+#define SGC_INLINE inline
+#endif
+
 //Fixed point mul w/ rounding :)
 template<typename T>
 static T FPMul(T a, T b, int bits) {
@@ -471,10 +477,8 @@ struct ChannelEx
 		SampleType* DSPOut;
 	} VolMix;
 	
-	void (ChannelEx::*StepFEG)();
-	void (ChannelEx::*StepStream)();
-	void (ChannelEx::*StepStreamInitial)();
-	
+	void (*StepStream)(ChannelEx&);
+
 	struct
 	{
 		s32 val;
@@ -489,27 +493,10 @@ struct ChannelEx
 		u32 Decay2Rate;
 		u32 ReleaseRate;
 	} AEG;
-	
-	struct
-	{
-		u32 value;
-		u32 GetValue() { return value >> EG_STEP_BITS;}
-		void SetValue(u32 fegb) { value = fegb << EG_STEP_BITS; }
 
-		EGState state = EG_Attack;
+	bool enabled;	//set to false to 'freeze' the channel
 
-		SampleType prev1;
-		SampleType prev2;
-		s32 fractSave;
-		s32 q;
-		u32 AttackRate;
-		u32 Decay1Rate;
-		u32 Decay2Rate;
-		u32 ReleaseRate;
-		bool active = false;
-	} FEG;
-	
-	struct Lfo
+struct Lfo
 	{
 		u32 counter;
 		u32 start_value;
@@ -517,6 +504,7 @@ struct ChannelEx
 		u8 alfo;
 		u8 alfo_shft;
 		fp_22_10 plfo_step;
+		bool random;		// if one of the waves is
 		int *plfo_scale;
 		LFOType alfoType;
 		LFOType plfoType;
@@ -531,6 +519,11 @@ struct ChannelEx
 		void Step()
 		{
 			counter--;
+			if (counter == 0 || random)
+				Update();
+		}
+		void Update()
+		{
 			if (counter == 0)
 			{
 				state++;
@@ -562,11 +555,31 @@ struct ChannelEx
 		static void (Lfo::*PLFOWS_CALC[4])();
 	} lfo;
 
-	bool enabled;	//set to false to 'freeze' the channel
+	struct
+	{
+		u32 value;
+		u32 GetValue() { return value >> EG_STEP_BITS;}
+		void SetValue(u32 fegb) { value = fegb << EG_STEP_BITS; }
+
+		EGState state = EG_Attack;
+
+		SampleType prev1;
+		SampleType prev2;
+		s32 fractSave;
+		s32 q;
+		u32 AttackRate;
+		u32 Decay1Rate;
+		u32 Decay2Rate;
+		u32 ReleaseRate;
+		bool active = false;
+	} FEG;
+	void (ChannelEx::*StepFEG)();
+	void (ChannelEx::*StepStreamInitial)();
+
 	bool quiet;
 	int ChannelNumber;
 
-	static void (ChannelEx::*STREAM_STEP_LUT[5][2][2])();
+	static void (*STREAM_STEP_LUT[5][2][2])(ChannelEx&);
 	static void (ChannelEx::*STREAM_INITAL_STEP_LUT[5])();
 	static void (ChannelEx::*FEG_STEP_LUT[4])();
 
@@ -577,8 +590,9 @@ struct ChannelEx
 	void StepDecodeSampleInitial() {
 		StepDecodeSample<PCMS, true>(0);
 	}
+	// Go to the next samples. step.ip must not be 0
 	template<PCMSType PCMS, bool LPCTL, bool LPSLNK>
-	void StreamStep();
+	static void StreamStep(ChannelEx& channel);
 
 	template<EGState state>
 	void AegStep();
@@ -718,7 +732,9 @@ struct ChannelEx
 		{
 			if (FEG.active)
 				(this->*StepFEG)();
-			(this->*StepStream)();
+			step.full += FPMul(update_rate, lfo.plfo_step.full, 10);
+			if (step.ip != 0)
+				StepStream(*this);
 			lfo.Step();
 		}
 	}
@@ -742,7 +758,14 @@ struct ChannelEx
 		const bool dspEnabled = config::DSPEnabled;
 		// A channel can only disable itself while stepping
 		for (u64 mask = enabledMask; mask != 0; mask &= mask - 1)
-			Chans[Common::LeastSignificantSetBit(mask)].Step(mixl, mixr, dspEnabled);
+		{
+			ChannelEx *channel = &Chans[Common::LeastSignificantSetBit(mask)];
+#if defined(__GNUC__) || defined(__clang__)
+			// Keep the address in a register. Otherwise it's computed again several times.
+			asm volatile("" : "+r"(channel));
+#endif
+			channel->Step(mixl, mixr, dspEnabled);
+		}
 	}
 
 	void SetAegState(EGState newstate)
@@ -867,6 +890,7 @@ struct ChannelEx
 	{
 		lfo.alfoType = (LFOType)ccd->ALFOWS;
 		lfo.plfoType = (LFOType)ccd->PLFOWS;
+		lfo.random = lfo.alfoType == LFOType::Random || lfo.plfoType == LFOType::Random;
 		if (lfo.alfoType == LFOType::Random && lfo.plfoType == LFOType::Random)
 		{
 			// Ignore LFOF if both are random
@@ -1056,13 +1080,13 @@ struct ChannelEx
 	}
 };
 
-void (ChannelEx::*ChannelEx::STREAM_STEP_LUT[5][2][2])();
+void (*ChannelEx::STREAM_STEP_LUT[5][2][2])(ChannelEx&);
 void (ChannelEx::*ChannelEx::STREAM_INITAL_STEP_LUT[5])();
 void (ChannelEx::*ChannelEx::FEG_STEP_LUT[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
 void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
 
-static SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
+static SGC_INLINE SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
 {
 	s32 sign = 1 - 2 * (sample / 8);
 
@@ -1086,7 +1110,7 @@ static T readAicaRam(u32 addr) {
 }
 
 template<PCMSType PCMS, bool Last>
-void ChannelEx::StepDecodeSample(u32 CA)
+SGC_INLINE void ChannelEx::StepDecodeSample(u32 CA)
 {
 	// Only ADPCM needs all intermediate samples to be decoded
 	if constexpr (!Last && (PCMS == PCM16 || PCMS == PCM8 || PCMS == NOISE))
@@ -1170,25 +1194,25 @@ void ChannelEx::StepDecodeSample(u32 CA)
 }
 
 template<PCMSType PCMS, bool LPCTL, bool LPSLNK>
-void ChannelEx::StreamStep()
+void ChannelEx::StreamStep(ChannelEx& channel)
 {
-	step.full += FPMul(update_rate, lfo.plfo_step.full, 10);
-	fp_22_10 sp = step;
-	step.ip = 0;
+	u32 count = channel.step.ip;
+	channel.step.ip = 0;
+	const auto& loop = channel.loop;
 
-	while (sp.ip > 0)
+	do
 	{
-		sp.ip--;
+		count--;
 
-		u32 CA = this->CA + 1;
+		u32 CA = channel.CA + 1;
 		const u32 lea = PCMS == ADPCM_STREAM ? loop.alignedLEA : loop.LEA;
 
 		if constexpr (LPSLNK)
 		{
-			if (AEG.state == EG_Attack && CA >= loop.LSA)
+			if (channel.AEG.state == EG_Attack && CA >= loop.LSA)
 			{
-				step_printf("[%d]LPSLNK : Switching to EG_Decay1 %X", ChannelNumber, AEG.GetValue());
-				SetAegState(EG_Decay1);
+				step_printf("[%d]LPSLNK : Switching to EG_Decay1 %X", channel.ChannelNumber, channel.AEG.GetValue());
+				channel.SetAegState(EG_Decay1);
 			}
 		}
 
@@ -1200,35 +1224,35 @@ void ChannelEx::StreamStep()
 				// It will then reset CA to 0 and stop playing, even for looping sounds.
 				if (CA >= loop.LSA)
 				{
-					loop.looped = 1;
+					channel.loop.looped = 1;
 					CA = 0;
-					disable();
+					channel.disable();
 				}
 			}
 			else
 			{
-				loop.looped = 1;
+				channel.loop.looped = 1;
 				if constexpr (!LPCTL)
 				{
 					CA = 0;
-					disable();
+					channel.disable();
 				}
 				else
 				{
 					CA = loop.LSA;
-					key_printf("[%d]LPCTL : Looping LSA %x LEA %x AEG %x", ChannelNumber, loop.LSA, loop.LEA, AEG.GetValue());
+					key_printf("[%d]LPCTL : Looping LSA %x LEA %x AEG %x", channel.ChannelNumber, loop.LSA, loop.LEA, channel.AEG.GetValue());
 				}
 			}
 		}
 
-		this->CA = CA;
+		channel.CA = CA;
 
 		//keep adpcm up to date
-		if (sp.ip == 0)
-			StepDecodeSample<PCMS, true>(CA);
+		if (count == 0)
+			channel.StepDecodeSample<PCMS, true>(CA);
 		else
-			StepDecodeSample<PCMS, false>(CA);
-	}
+			channel.StepDecodeSample<PCMS, false>(CA);
+	} while (count != 0);
 }
 
 template<LFOType Type>
