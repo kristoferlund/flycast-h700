@@ -3,6 +3,7 @@
 
 #include "ccn.h"
 #include "mmu.h"
+#include "fastmmu.h"
 #include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_mmr.h"
 #include "hw/sh4/sh4_core.h"
@@ -29,7 +30,10 @@ static void CCN_PTEH_write(u32 addr, u32 value)
 	temp.reg_data = value & 0xfffffcff;
 #ifdef FAST_MMU
 	if (temp.ASID != CCN_PTEH.ASID)
+	{
 		mmuAddressLUTFlush(false);
+		mmuFastFlush(false);
+	}
 #endif
 
 	CCN_PTEH = temp;

@@ -17,6 +17,8 @@
     along with reicast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "mmu.h"
+#include "fastmmu.h"
+#include "hw/mem/addrspace.h"
 #include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_core.h"
 #include "types.h"
@@ -189,6 +191,8 @@ bool UTLB_Sync(u32 entry)
 	lru_address = tlb_entry.Address.VPN << 10;
 
 	cache_entry(tlb_entry);
+	// A new entry replaces the previous ones for the same page
+	mmuFastFlushJumps();
 
 	if (!mmu_enabled())
 	{
@@ -221,9 +225,9 @@ MmuError mmu_full_lookup(u32 va, const TLB_Entry** tlb_entry_ret, u32& rv)
 	{
 		if (/*lru_entry->Data.V == 1 && */
 				lru_address == (va & lru_mask)
-				&& (lru_entry->Address.ASID == CCN_PTEH.ASID
-						|| lru_entry->Data.SH == 1
-						/*|| (sr.MD == 1 && CCN_MMUCR.SV == 1)*/))	// SV=1 not handled
+				// find_entry() doesn't find shared pages of another ASID either. The result, and the cycles added
+				// by the WinCE hack, must not depend on the previous lookup.
+				&& lru_entry->Address.ASID == CCN_PTEH.ASID)	// SV=1 not handled
 		{
 			//VPN->PPN | low bits
 			rv = (lru_entry->Data.PPN << 10) | (va & ~lru_mask);
@@ -333,5 +337,81 @@ void mmu_flush_table()
 	lru_entry = nullptr;
 	flush_cache();
 	mmuAddressLUTFlush(true);
+	mmuFastFlush(true);
+}
+
+MmuFastTables mmuFast;
+// Pages to clear at the next flush. Slot 0 is flushed more often.
+static u32 slot0Pages[0x2000];
+static u32 slot0Count;
+static u32 userPages[0x80000];
+static u32 userCount;
+static bool jumpsUsed = true;
+// Never matches an address. 0 does: Windows CE jumps there.
+static constexpr MmuFastTables::Jump NoJump { 1, nullptr };
+
+void mmuFastInit()
+{
+	if (!addrspace::fullSpace)
+		return;
+	for (u32 vpn = std::size(mmuFast.page) / 2; vpn < std::size(mmuFast.page); vpn++)
+		mmuFast.page[vpn] = (u64)addrspace::ram_base;
+}
+
+void mmuFastFlushJumps()
+{
+	if (jumpsUsed)
+	{
+		for (auto& jump : mmuFast.jump)
+			jump = NoJump;
+		memset(mmuFast.sq, 0, sizeof(mmuFast.sq));
+		jumpsUsed = false;
+	}
+}
+
+void mmuFastFlush(bool full)
+{
+	for (u32 i = 0; i < slot0Count; i++)
+		mmuFast.page[slot0Pages[i]] = 0;
+	slot0Count = 0;
+	if (full)
+	{
+		for (u32 i = 0; i < userCount; i++)
+			mmuFast.page[userPages[i]] = 0;
+		userCount = 0;
+	}
+	mmuFastFlushJumps();
+}
+
+void mmuFastRemoveJump(u32 vaddr, void *code)
+{
+	auto& jump = mmuFast.jump[MmuFastTables::jumpIndex(vaddr)];
+	if (jump.code == code)
+		jump = NoJump;
+}
+
+void mmuFastAddJump(u32 vaddr, void *code)
+{
+	mmuFast.jump[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
+	jumpsUsed = true;
+}
+
+void mmuFastAddPage(u32 vaddr, u32 paddr)
+{
+	const u32 vpn = vaddr >> 12;
+	if (mmuFast.page[vpn] == 0)
+	{
+		if (vpn < std::size(slot0Pages))
+			slot0Pages[slot0Count++] = vpn;
+		else
+			userPages[userCount++] = vpn;
+	}
+	mmuFast.page[vpn] = (u64)addrspace::ram_base + (paddr & ~0xfff) - (vaddr & ~0xfff);
+}
+
+void mmuFastAddSq(u32 vaddr, u32 paddr)
+{
+	mmuFast.sq[(vaddr >> 12) % std::size(mmuFast.sq)] = (paddr & ~0xfff) | 1;
+	jumpsUsed = true;
 }
 #endif 	// FAST_MMU

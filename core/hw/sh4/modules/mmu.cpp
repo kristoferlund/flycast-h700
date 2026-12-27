@@ -1,4 +1,5 @@
 #include "mmu.h"
+#include "fastmmu.h"
 #include "hw/mem/addrspace.h"
 #include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_interrupts.h"
@@ -484,6 +485,7 @@ void MMU_init()
 	// pre-fill kernel memory
 	for (u32 vpn = std::size(mmuAddressLUT) / 2; vpn < std::size(mmuAddressLUT); vpn++)
 		mmuAddressLUT[vpn] = vpn << 12;
+	mmuFastInit();
 #endif
 }
 
@@ -574,6 +576,9 @@ void mmu_TranslateSQW(u32 adr, u32 *out)
 			mmu_raise_exception(tv, adr, MMU_TT_DREAD);
 
 		*out = addr;
+#ifdef FAST_MMU
+		mmuFastAddSq(adr, addr);
+#endif
 	}
 }
 

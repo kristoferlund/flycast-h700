@@ -16,6 +16,7 @@
 #include "hw/sh4/sh4_opcode_list.h"
 #include "hw/sh4/sh4_sched.h"
 #include "hw/sh4/modules/mmu.h"
+#include "hw/sh4/modules/fastmmu.h"
 #include "oslib/virtmem.h"
 #include "hw/mem/addrspace.h"
 #include "cfg/option.h"
@@ -353,6 +354,9 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
 	block_ptr->pBranchBlock = NULL;
 	block_ptr->Relink();
 
+#ifdef FAST_MMU
+	mmuFastRemoveJump(block_ptr->vaddr, (void *)CC_RW2RX(block_ptr->code));
+#endif
 	// Remove from jump table
 	verify((void*)bm_GetCode(block_ptr->addr) == CC_RW2RX((void*)block_ptr->code));
 	FPCA(block_ptr->addr) = ngen_FailedToFindBlock;
@@ -431,6 +435,9 @@ void bm_UnlockPage(u32 addr, u32 size)
 void bm_ResetCache()
 {
 	untrackAll();
+#ifdef FAST_MMU
+	mmuFastFlushJumps();
+#endif
 	sh4Dynarec->reset();
 	addrspace::bm_reset();
 
@@ -474,6 +481,9 @@ void bm_ResetCache()
 void bm_ResetTempCache(bool full)
 {
 	idle_reset();
+#ifdef FAST_MMU
+	mmuFastFlushJumps();
+#endif
 	if (!full)
 	{
 		for (const auto& block : all_temp_blocks)

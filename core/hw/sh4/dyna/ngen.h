@@ -22,6 +22,8 @@
 //Called from ngen_FailedToFindBlock
 DynarecCodeEntryPtr DYNACALL rdv_FailedToFindBlock(u32 pc);
 DynarecCodeEntryPtr DYNACALL rdv_FailedToFindBlock_pc();
+// Finds, compiles and caches the block at a virtual address when the mmu is on
+DynarecCodeEntryPtr DYNACALL rdv_MmuDispatch(u32 pc);
 //Called when a block check failed, and the block needs to be invalidated
 DynarecCodeEntryPtr DYNACALL rdv_BlockCheckFail(u32 addr);
 // Registers a custom FailedToFindBlock handler function

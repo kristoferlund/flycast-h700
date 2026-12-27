@@ -7,6 +7,8 @@
 
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/modules/mmu.h"
+#include "hw/sh4/modules/fastmmu.h"
+#include "hw/mem/addrspace.h"
 
 #include "blockmanager.h"
 #include "ngen.h"
@@ -267,6 +269,63 @@ DynarecCodeEntryPtr DYNACALL rdv_BlockCheckFail(u32 addr)
 	return (DynarecCodeEntryPtr)CC_RW2RX(compilePC(blockcheck_failures));
 }
 
+#ifdef FAST_MMU
+// Finds or compiles the code at the virtual address pc. Returns an executable address.
+// Contrary to the other functions, this makes sure that the block was compiled for this virtual address.
+DynarecCodeEntryPtr DYNACALL rdv_MmuDispatch(u32 pc)
+{
+	Sh4cntx.pc = pc;
+	while (true)
+	{
+		// These may raise an exception and change pc
+		DynarecCodeEntryPtr code = bm_GetCodeByVAddr(Sh4cntx.pc);
+		if (code == ngen_FailedToFindBlock)
+		{
+			if (compilePC(0) == nullptr)
+				continue;
+			code = bm_GetCodeByVAddr(Sh4cntx.pc);
+		}
+		RuntimeBlockInfoPtr block = bm_GetBlock((void *)code);
+		if (block == nullptr)
+			continue;
+		if (block->vaddr != Sh4cntx.pc)
+		{
+			rdv_BlockCheckFail(block->addr);
+			continue;
+		}
+		mmuFastAddJump(block->vaddr, (void *)code);
+		return code;
+	}
+}
+
+// Links two blocks in the same page
+static void *linkMmuBlock(u8 *code, u32 branch)
+{
+	RuntimeBlockInfoPtr rbi = bm_GetBlock(code);
+	const bool stale = rbi == nullptr;
+	if (stale)
+		rbi = bm_GetStaleBlock(code);
+	verify(rbi != nullptr);
+	const u32 pc = branch ? rbi->BranchBlock : rbi->NextBlock;
+	void *target = (void *)rdv_MmuDispatch(pc);
+	// The block may have been discarded, or everything
+	if (!stale && Sh4cntx.pc == pc && !rbi->temp_block && bm_GetBlock(code) == rbi)
+	{
+		RuntimeBlockInfoPtr next = bm_GetBlock(target);
+		if (next != nullptr && !next->temp_block && next->vaddr == pc)
+		{
+			if (rbi->BranchBlock == pc)
+				rbi->pBranchBlock = next.get();
+			if (rbi->NextBlock == pc)
+				rbi->pNextBlock = next.get();
+			next->AddRef(rbi);
+			rbi->Relink();
+		}
+	}
+	return target;
+}
+#endif
+
 //Finds or compiles code @pc
 static DynarecCodeEntryPtr findOrCompile()
 {
@@ -281,6 +340,10 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 {
 	// code is the RX addr to return after, however bm_GetBlock returns RW
 	//DEBUG_LOG(DYNAREC, "rdv_LinkBlock %p pc %08x", code, dpc);
+#if defined(FAST_MMU) && HOST_CPU == CPU_ARM64
+	if (mmu_enabled() && addrspace::fullSpace)
+		return linkMmuBlock(code, dpc);
+#endif
 	RuntimeBlockInfoPtr rbi = bm_GetBlock(code);
 	bool stale_block = false;
 	if (!rbi)

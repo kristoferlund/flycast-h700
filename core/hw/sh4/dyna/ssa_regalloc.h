@@ -59,7 +59,7 @@ public:
 		{
 			FlushAllRegs(true);
 		}
-		else if (mmu_enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref))
+		else if (mmu_enabled() && !lazyWriteback && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref))
 		{
 			FlushAllRegs(false);
 		}
@@ -100,6 +100,8 @@ public:
 			AllocSourceReg(op->rs1);
 			AllocSourceReg(op->rs2);
 			AllocSourceReg(op->rs3);
+			if (lazyWriteback)
+				CollectUnsaved(op);
 			// Hard flush vector ops destination regs
 			// Note that this is incorrect if a reg is both src (scalar) and dest (vec). However such an op doesn't exist.
 			if (op->rd.is_reg() && op->rd.count() > MaxVecSize)
@@ -416,7 +418,7 @@ private:
 			shil_opcode* op = &block->oplist[i];
 			// if a subsequent op needs all or some regs flushed to mem
 			// TODO we could look at the ifb op to optimize what to flush
-			if (op->op == shop_ifb || (mmu_enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref)))
+			if (op->op == shop_ifb || (mmu_enabled() && !lazyWriteback && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref)))
 				return true;
 			if (op->op == shop_sync_sr && (/*reg == reg_sr_T ||*/ reg == reg_sr_status || (reg >= reg_r0 && reg <= reg_r7)
 					|| (reg >= reg_r0_Bank && reg <= reg_r7_Bank)))
@@ -545,6 +547,9 @@ private:
 				reg_alloced[spilled_reg].write_back = true;
 		}
 		verify(spilled_reg != Sh4RegType::NoReg);
+		if (lazyWriteback && reg_alloced[spilled_reg].dirty)
+			// The value may be needed by an exception
+			reg_alloced[spilled_reg].write_back = true;
 
 		if (source)
 			FlushReg(spilled_reg, true);
@@ -562,6 +567,17 @@ private:
 				host_gregs.push_front((nreg_t)host_reg);
 			pending_flushes.push_back(spilled_reg);
 		}
+	}
+
+	// Lists the values that aren't up to date in the context when an instruction that may throw an exception starts
+	void CollectUnsaved(const shil_opcode *op)
+	{
+		unsaved.clear();
+		if (op->op != shop_readm && op->op != shop_writem && op->op != shop_pref)
+			return;
+		for (const auto& [reg, alloc] : reg_alloced)
+			if (alloc.dirty)
+				unsaved.push_back({ reg, alloc.host_reg });
 	}
 
 	bool IsVectorOp(shil_opcode* op)
@@ -660,6 +676,16 @@ private:
 	std::map<Sh4RegType, reg_alloc> reg_alloced;
 	int opnum = 0;
 
+protected:
+	struct UnsavedReg {
+		Sh4RegType reg;
+		u32 host_reg;
+	};
+	// If true, the code generator saves these registers itself when a memory access throws an exception
+	bool lazyWriteback = false;
+	std::vector<UnsavedReg> unsaved;
+
+private:
 	bool final_opend = false;
 	bool fast_forwarding = false;
 public:
