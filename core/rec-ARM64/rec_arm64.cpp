@@ -1383,8 +1383,9 @@ public:
 	{
 		Label miss;
 		Ldr(x2, MemOperand(x27, (int)offsetof(MmuFastTables, currentJumps) - (int)offsetof(MmuFastTables, page)));
-		static_assert(MmuFastTables::JumpCount == 1 << 12 && sizeof(MmuFastTables::Jump) == 16);
-		Ubfx(w1, w29, 1, 12);
+		static_assert(MmuFastTables::JumpCount == 1 << 14 && sizeof(MmuFastTables::Jump) == 16);
+		Eor(w1, w29, Operand(w29, LSR, 12));
+		Ubfx(w1, w1, 1, 14);
 		Add(x1, x2, Operand(x1, LSL, 4));
 		Ldp(x0, x15, MemOperand(x1));
 		Cmp(x0, x29);
@@ -1392,7 +1393,7 @@ public:
 		Br(x15);
 		Bind(&miss);
 	}
-	static constexpr int MmuJumpSize = 7;
+	static constexpr int MmuJumpSize = 8;
 
 	void GenBlockExit(RuntimeBlockInfo *block, bool branch)
 	{

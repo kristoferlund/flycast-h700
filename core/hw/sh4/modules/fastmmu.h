@@ -6,7 +6,7 @@
 
 struct MmuFastTables
 {
-	static constexpr u32 JumpCount = 4096;
+	static constexpr u32 JumpCount = 1 << 14;
 
 	// Windows CE switches between a few processes many times per frame: each one keeps its jumps.
 	static constexpr u32 JumpTables = 8;
@@ -26,7 +26,8 @@ struct MmuFastTables
 	u32 sq[0x4000];
 
 	static u32 jumpIndex(u32 vaddr) {
-		return (vaddr >> 1) % JumpCount;
+		// Libraries are aligned, so many blocks have the same lower bits
+		return ((vaddr ^ (vaddr >> 12)) >> 1) % JumpCount;
 	}
 };
 
