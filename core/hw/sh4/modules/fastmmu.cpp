@@ -346,9 +346,44 @@ static u32 slot0Pages[0x2000];
 static u32 slot0Count;
 static u32 userPages[0x80000];
 static u32 userCount;
-static bool jumpsUsed = true;
 // Never matches an address. 0 does: Windows CE jumps there.
 static constexpr MmuFastTables::Jump NoJump { 1, nullptr };
+static struct {
+	int asid = -1;		// -1: empty
+	bool used = true;
+} jumpTables[MmuFastTables::JumpTables];
+static bool sqUsed = true;
+
+static void flushJumpTable(u32 i)
+{
+	if (jumpTables[i].used)
+	{
+		for (auto& jump : mmuFast.jump[i])
+			jump = NoJump;
+		jumpTables[i].used = false;
+	}
+	jumpTables[i].asid = -1;
+}
+
+static void selectJumpTable()
+{
+	const u32 i = CCN_PTEH.ASID % MmuFastTables::JumpTables;
+	if (jumpTables[i].asid != (int)CCN_PTEH.ASID)
+	{
+		flushJumpTable(i);
+		jumpTables[i].asid = CCN_PTEH.ASID;
+	}
+	mmuFast.currentJumps = mmuFast.jump[i];
+}
+
+static void flushSq()
+{
+	if (sqUsed)
+	{
+		memset(mmuFast.sq, 0, sizeof(mmuFast.sq));
+		sqUsed = false;
+	}
+}
 
 void mmuFastInit()
 {
@@ -360,20 +395,29 @@ void mmuFastInit()
 
 void mmuFastFlushJumps()
 {
-	if (jumpsUsed)
-	{
-		for (auto& jump : mmuFast.jump)
-			jump = NoJump;
-		memset(mmuFast.sq, 0, sizeof(mmuFast.sq));
-		jumpsUsed = false;
-	}
+	for (u32 i = 0; i < MmuFastTables::JumpTables; i++)
+		flushJumpTable(i);
+	selectJumpTable();
+	flushSq();
 }
 
-void mmuFastFlush(bool full)
+static void flushSlot0()
 {
 	for (u32 i = 0; i < slot0Count; i++)
 		mmuFast.page[slot0Pages[i]] = 0;
 	slot0Count = 0;
+}
+
+void mmuFastSwitchAsid()
+{
+	flushSlot0();
+	selectJumpTable();
+	flushSq();
+}
+
+void mmuFastFlush(bool full)
+{
+	flushSlot0();
 	if (full)
 	{
 		for (u32 i = 0; i < userCount; i++)
@@ -385,15 +429,20 @@ void mmuFastFlush(bool full)
 
 void mmuFastRemoveJump(u32 vaddr, void *code)
 {
-	auto& jump = mmuFast.jump[MmuFastTables::jumpIndex(vaddr)];
-	if (jump.code == code)
-		jump = NoJump;
+	for (auto& table : mmuFast.jump)
+	{
+		auto& jump = table[MmuFastTables::jumpIndex(vaddr)];
+		if (jump.code == code)
+			jump = NoJump;
+	}
 }
 
 void mmuFastAddJump(u32 vaddr, void *code)
 {
-	mmuFast.jump[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
-	jumpsUsed = true;
+	// The WinCE hack also changes the ASID register
+	selectJumpTable();
+	mmuFast.currentJumps[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
+	jumpTables[CCN_PTEH.ASID % MmuFastTables::JumpTables].used = true;
 }
 
 void mmuFastAddPage(u32 vaddr, u32 paddr)
@@ -412,6 +461,6 @@ void mmuFastAddPage(u32 vaddr, u32 paddr)
 void mmuFastAddSq(u32 vaddr, u32 paddr)
 {
 	mmuFast.sq[(vaddr >> 12) % std::size(mmuFast.sq)] = (paddr & ~0xfff) | 1;
-	jumpsUsed = true;
+	sqUsed = true;
 }
 #endif 	// FAST_MMU

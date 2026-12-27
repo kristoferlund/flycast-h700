@@ -1382,7 +1382,7 @@ public:
 	void GenMmuJump()
 	{
 		Label miss;
-		Add(x2, x27, offsetof(MmuFastTables, jump));
+		Ldr(x2, MemOperand(x27, (int)offsetof(MmuFastTables, currentJumps) - (int)offsetof(MmuFastTables, page)));
 		static_assert(MmuFastTables::JumpCount == 1 << 12 && sizeof(MmuFastTables::Jump) == 16);
 		Ubfx(w1, w29, 1, 12);
 		Add(x1, x2, Operand(x1, LSL, 4));
@@ -1671,7 +1671,7 @@ public:
 			Bind(&reenterLabel);
 			Ldr(x28, MemOperand(sp, FRAME_CONTEXT));	// Set context
 			if (fastMmu())
-				Mov(x27, reinterpret_cast<uintptr_t>(&mmuFast));
+				Mov(x27, reinterpret_cast<uintptr_t>(mmuFast.page));
 			else
 				Mov(x27, reinterpret_cast<uintptr_t>(mmuAddressLUT));
 		}

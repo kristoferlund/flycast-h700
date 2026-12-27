@@ -29,14 +29,16 @@ static void CCN_PTEH_write(u32 addr, u32 value)
 	CCN_PTEH_type temp;
 	temp.reg_data = value & 0xfffffcff;
 #ifdef FAST_MMU
-	if (temp.ASID != CCN_PTEH.ASID)
-	{
+	const bool asidChanged = temp.ASID != CCN_PTEH.ASID;
+	if (asidChanged)
 		mmuAddressLUTFlush(false);
-		mmuFastFlush(false);
-	}
 #endif
 
 	CCN_PTEH = temp;
+#ifdef FAST_MMU
+	if (asidChanged)
+		mmuFastSwitchAsid();
+#endif
 }
 
 static void CCN_MMUCR_write(u32 addr, u32 value)
