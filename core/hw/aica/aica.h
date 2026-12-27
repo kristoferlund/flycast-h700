@@ -401,4 +401,10 @@ public:
 
 extern AicaTimer timers[3];
 
+
+// Update the SH4 interrupt. Returns true if it's active
+bool UpdateSh4Ints();
+// Set while running on the worker thread: the SH4 interrupt is updated later
+extern bool deferSh4Ints;
+
 } // namespace aica

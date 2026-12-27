@@ -23,6 +23,18 @@ void initRtc();
 void resetRtc(bool hard);
 void termRtc();
 
+// See aica_thread.cpp
+// A sample must be generated, now or later
+void sampleDue();
+extern bool samplesDue;
+void catchUpDue();
+// Bring the AICA up to date. Must be called before anything outside of it accesses its registers or ram.
+static inline void catchUp() {
+	if (samplesDue)
+		catchUpDue();
+}
+void stopThread();
+
 void setMidiReceiver(void (*handler)(u8 data));
 void midiSend(u8 data);
 

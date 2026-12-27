@@ -9,6 +9,8 @@ namespace aica::sgc
 {
 
 void AICA_Sample();
+// Number of samples before one that reads a CDDA sector
+u32 samplesUntilSector();
 // Runs the DSP and the final mix of consecutive samples. Called by the DSP worker thread.
 void processDeferred(const dsp::DeferredSample *samples, u32 count);
 

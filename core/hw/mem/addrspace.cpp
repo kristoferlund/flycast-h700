@@ -421,8 +421,7 @@ void mapViewPage(u32 view, u32 vaddr, u32 paddr)
 		rc = virtmem::map_page(page, offset, !viewLocked[index]);
 		viewAliases[index].push_back(page);
 	}
-	else if ((paddr >> 29) != 7 && (paddr & 0x1F800000) == 0x00800000)
-		rc = virtmem::map_page(page, MAP_ARAM_START_OFFSET + (paddr & ARAM_MASK & ~0xfff), false);
+	// The AICA must be brought up to date before its ram is accessed, so it isn't mapped
 	if (!rc)
 		die("mmap failed");
 }

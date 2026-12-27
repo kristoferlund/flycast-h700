@@ -748,6 +748,7 @@ void Emulator::runInternal()
 			} while (resetRequested);
 		}
 		// Output all the samples of this run
+		aica::catchUp();
 		aica::dsp::sync();
 	} catch (...) {
 		runner.term();
@@ -914,6 +915,7 @@ void Emulator::loadstate(Deserializer& deser)
 		custom_texture.init();
 	}
 #if FEAT_AREC == DYNAREC_JIT
+	aica::catchUp();
 	aica::arm::recompiler::flush();
 #endif
 	mmu_flush_table();
@@ -1088,6 +1090,7 @@ void Emulator::vblank()
 {
 	EventManager::event(Event::VBlank);
 	// Don't hold back the samples of this frame
+	aica::catchUp();
 	aica::dsp::flush();
 	runner.execTasks();
 	// Time out if a frame hasn't been rendered for 50 ms

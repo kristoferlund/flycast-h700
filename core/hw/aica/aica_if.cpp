@@ -326,6 +326,7 @@ void Write_DmaStart(u32 addr, u32 data)
 		std::swap(src, dst);
 	DEBUG_LOG(AICA, "%s: DMA Write to %X from %X %d bytes", LogTag, dst, src, len);
 
+	catchUp();
 	dsp::syncRam(src, len);
 	dsp::syncRam(dst, len);
 	WriteMemBlock_nommu_dma(dst, src, len);
@@ -397,6 +398,7 @@ static void Write_SB_ADST(u32 addr, u32 data)
 			else
 				DEBUG_LOG(AICA, "AICA-DMA : SB_ADDIR==0:DMA Write to 0x%X from 0x%X %x bytes", dst, src, SB_ADLEN);
 
+			catchUp();
 			dsp::syncRam(src, len);
 			dsp::syncRam(dst, len);
 			WriteMemBlock_nommu_dma(dst, src, len);
@@ -517,6 +519,7 @@ void sbTerm()
 
 void serialize(Serializer& ser)
 {
+	catchUp();
 	dsp::sync();
 	ser << arm::aica_interr;
 	ser << arm::aica_reg_L;
@@ -553,6 +556,7 @@ void serialize(Serializer& ser)
 
 void deserialize(Deserializer& deser)
 {
+	catchUp();
 	dsp::sync();
 	deser >> arm::aica_interr;
 	deser >> arm::aica_reg_L;

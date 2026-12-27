@@ -5,6 +5,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         aica_if.h
         aica_mem.cpp
         aica_mem.h
+        aica_thread.cpp
         dsp.cpp
         dsp_thread.cpp
         dsp.h

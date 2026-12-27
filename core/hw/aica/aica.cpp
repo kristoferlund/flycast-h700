@@ -63,9 +63,11 @@ static void update_arm_interrupts()
 }
 
 //sh4 side
-static bool UpdateSh4Ints()
+bool UpdateSh4Ints()
 {
 	u32 p_ints = MCIEB->full & MCIPD->full;
+	if (deferSh4Ints)
+		return p_ints != 0;
 	if (p_ints)
 	{
 		if ((SB_ISTEXT & SH4_IRQ_BIT) == 0)
@@ -87,7 +89,7 @@ constexpr int AICA_TICK = 4535;		// 44.1 KHz
 
 static int AicaUpdate(int tag, int cycles, int jitter, void *arg)
 {
-	arm::run(1);
+	sampleDue();
 
 	return AICA_TICK;
 }
@@ -240,6 +242,7 @@ template void writeTimerAndIntReg<>(u32 reg, u32 data);
 
 void midiSend(u8 data)
 {
+	catchUp();
 	midiSendBuffer.push_back(data);
 	SCIPD->MIDI_IN = 1;
 	update_arm_interrupts();
@@ -260,6 +263,7 @@ void init()
 
 void reset(bool hard)
 {
+	catchUp();
 	if (hard)
 	{
 		initMem();
@@ -275,6 +279,7 @@ void reset(bool hard)
 
 void term()
 {
+	stopThread();
 	arm::term();
 	sgc::term();
 	termMem();

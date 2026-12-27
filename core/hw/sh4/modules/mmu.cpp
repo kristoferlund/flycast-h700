@@ -1,4 +1,5 @@
 #include "mmu.h"
+#include "hw/aica/aica_if.h"
 #include "fastmmu.h"
 #include "hw/mem/addrspace.h"
 #include "hw/sh4/sh4_if.h"
@@ -440,6 +441,7 @@ retry_ITLB_Match:
 
 void mmu_set_state()
 {
+	aica::catchUp();
 	if (CCN_MMUCR.AT == 1)
 	{
 		// Detect if we're running Windows CE

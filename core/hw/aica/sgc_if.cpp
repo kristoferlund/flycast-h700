@@ -1586,6 +1586,7 @@ void ReadCommonReg(u32 reg,bool byte)
 
 void vmuBeep(int on, int period)
 {
+	catchUp();
 	beep.update(on, period);
 }
 
@@ -1684,6 +1685,10 @@ void processDeferred(const dsp::DeferredSample *samples, u32 count)
 	}
 	if (outCount != 0)
 		WriteSamples(output, outCount);
+}
+
+u32 samplesUntilSector() {
+	return cdda_index >= CDDA_SIZE ? 0 : (CDDA_SIZE - cdda_index) / 2;
 }
 
 void AICA_Sample()
