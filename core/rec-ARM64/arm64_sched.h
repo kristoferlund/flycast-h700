@@ -24,14 +24,13 @@ public:
 		: stateStart(guestStateStart), stateEnd(guestStateEnd), handlerReads(gpr(cyclesReg)) {}
 
 	// An access to guest memory when the mmu is on:
-	//   cbz xP, <miss>
-	//   ldr/str rV, [xP, wA, uxtw]		or	add xP, xP, wA, uxtw; ldp/stp s1, s2, [xP]
-	// The code at <miss> returns after the cbz. It keeps the registers in mmuKept.
+	//   ldr/str rV, [x27, wA, uxtw]		or	add xP, x27, wA, uxtw; ldp/stp s1, s2, [xP]
+	// If it faults, the code that handles it keeps the registers in mmuKept.
 	struct MmuAccess
 	{
-		u32 index;		// position of the cbz, updated by run()
+		u32 index;		// position of the first instruction, updated by run()
 		u32 length;
-		u64 unsaved;	// allocated registers that <miss> writes to the context
+		u64 unsaved;	// allocated registers that are written to the context if there's an exception
 	};
 	static constexpr u64 MmuKept = 0xEE7;	// x0-x2, x5-x7, x9-x11
 
@@ -94,18 +93,6 @@ public:
 					i += node.length;
 					continue;
 				}
-				if ((start[i] & 0xFFE0FC00) == 0xF8607800 && ((start[i] >> 5) & 31) == 27)
-				{
-					// ldr xP, [x27, xN, lsl #3]
-					node.code[0] = start[i];
-					node.unit = Memory;
-					node.address = node.reads = gpr((start[i] >> 16) & 31) | gpr(27);
-					node.writes = gpr(start[i] & 31);
-					node.latency = 3;
-					nodes.push_back(node);
-					i++;
-					continue;
-				}
 			}
 			if (i + 1 < count && !target[i + 1] && decodeGuestPair(start + i, node))
 			{
@@ -139,7 +126,7 @@ private:
 
 	struct Node
 	{
-		u32 code[3] {};
+		u32 code[2] {};
 		int mmuAccess = -1;
 		u8 length = 1;
 		Unit unit = Alu;
@@ -231,17 +218,16 @@ private:
 			n.code[i] = code[i];
 		n.unit = Memory;
 		n.mem = Guest;
-		const u32 page = code[0] & 31;
 		const u32 op = code[access.length - 1];
-		n.address = gpr(page) | gpr((code[1] >> 16) & 31);
+		n.address = gpr(27) | gpr((code[0] >> 16) & 31);
 		n.reads = n.address | access.unsaved;
 		u64 data;
-		if (access.length == 3)
+		if (access.length == 2)
 		{
 			n.store = (op & 0x00400000) == 0;
 			data = fpr(op & 31) | fpr((op >> 10) & 31);
 			n.latency = 5;
-			n.clobbers = gpr(page);
+			n.clobbers = gpr(code[0] & 31);
 		}
 		else
 		{

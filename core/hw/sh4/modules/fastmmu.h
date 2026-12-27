@@ -1,27 +1,21 @@
 /*
-	Tables used by the arm64 recompiler when the mmu is on (Windows CE games) and the whole guest address space is mapped.
+	Used by the arm64 recompiler when the mmu is on (Windows CE games). Each address space (ASID) has a view of the guest
+	virtual memory, see addrspace.h, and a table of blocks by virtual address.
 */
 #pragma once
 #include "types.h"
+#include "hw/mem/addrspace.h"
 
 struct MmuFastTables
 {
 	static constexpr u32 JumpCount = 1 << 14;
-
-	// Windows CE switches between a few processes many times per frame: each one keeps its jumps.
-	static constexpr u32 JumpTables = 8;
-
 	struct Jump
 	{
 		u64 vaddr;
 		void *code;		// executable address
 	};
-	// Table of the current ASID. Generated code reads it just before page.
-	Jump *currentJumps;
-	// Host address of each virtual 4K page, minus its virtual address. 0 if unknown.
-	u64 page[0x100000];
-	// Blocks by virtual address. The entries are valid until the next change of the TLB.
-	Jump jump[JumpTables][JumpCount];
+	static_assert(JumpCount * sizeof(Jump) == addrspace::ViewJumpOffset);
+
 	// Physical address | 1 of each 4K page of the store queue area
 	u32 sq[0x4000];
 
@@ -33,9 +27,17 @@ struct MmuFastTables
 
 extern MmuFastTables mmuFast;
 
+static inline bool mmuFastAvailable() {
+	return addrspace::views != nullptr;
+}
+// The current view is stored just before the sh4 context
+static constexpr int MmuViewOffset = -8;
+
 void mmuFastInit();
-// Same scope as mmuAddressLUTFlush()
-void mmuFastFlush(bool full);
+// Forget all user pages
+void mmuFastFlush();
+// Forget the pages of slot 0, that depend on the ASID, and all jumps
+void mmuFastTlbChanged();
 void mmuFastFlushJumps();
 // The ASID has changed
 void mmuFastSwitchAsid();

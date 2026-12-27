@@ -192,7 +192,7 @@ bool UTLB_Sync(u32 entry)
 
 	cache_entry(tlb_entry);
 	// A new entry replaces the previous ones for the same page
-	mmuFastFlushJumps();
+	mmuFastTlbChanged();
 
 	if (!mmu_enabled())
 	{
@@ -337,43 +337,45 @@ void mmu_flush_table()
 	lru_entry = nullptr;
 	flush_cache();
 	mmuAddressLUTFlush(true);
-	mmuFastFlush(true);
+	mmuFastFlush();
 }
 
 MmuFastTables mmuFast;
-// Pages to clear at the next flush. Slot 0 is flushed more often.
-static u32 slot0Pages[0x2000];
-static u32 slot0Count;
-static u32 userPages[0x80000];
-static u32 userCount;
 // Never matches an address. 0 does: Windows CE jumps there.
 static constexpr MmuFastTables::Jump NoJump { 1, nullptr };
 static struct {
 	int asid = -1;		// -1: empty
-	bool used = true;
-} jumpTables[MmuFastTables::JumpTables];
+	bool jumps = true;	// has jumps
+} mmuViews[addrspace::ViewCount];
 static bool sqUsed = true;
+
+static MmuFastTables::Jump *getJumps(u32 view) {
+	return (MmuFastTables::Jump *)(addrspace::getView(view) - addrspace::ViewJumpOffset);
+}
 
 static void flushJumpTable(u32 i)
 {
-	if (jumpTables[i].used)
+	if (mmuViews[i].jumps)
 	{
-		for (auto& jump : mmuFast.jump[i])
-			jump = NoJump;
-		jumpTables[i].used = false;
+		std::fill_n(getJumps(i), MmuFastTables::JumpCount, NoJump);
+		mmuViews[i].jumps = false;
 	}
-	jumpTables[i].asid = -1;
 }
 
-static void selectJumpTable()
+static u32 currentView() {
+	return CCN_PTEH.ASID % addrspace::ViewCount;
+}
+
+static void selectView()
 {
-	const u32 i = CCN_PTEH.ASID % MmuFastTables::JumpTables;
-	if (jumpTables[i].asid != (int)CCN_PTEH.ASID)
+	const u32 i = currentView();
+	if (mmuViews[i].asid != (int)CCN_PTEH.ASID)
 	{
 		flushJumpTable(i);
-		jumpTables[i].asid = CCN_PTEH.ASID;
+		addrspace::unmapView(i, 0, 0x100000000ull);
+		mmuViews[i].asid = CCN_PTEH.ASID;
 	}
-	mmuFast.currentJumps = mmuFast.jump[i];
+	*(u8 **)((u8 *)&p_sh4rcb->cntx + MmuViewOffset) = addrspace::getView(i);
 }
 
 static void flushSq()
@@ -387,52 +389,57 @@ static void flushSq()
 
 void mmuFastInit()
 {
-	if (!addrspace::fullSpace)
+	if (mmuFastAvailable() || !addrspace::initViews())
 		return;
-	for (u32 vpn = std::size(mmuFast.page) / 2; vpn < std::size(mmuFast.page); vpn++)
-		mmuFast.page[vpn] = (u64)addrspace::ram_base;
+	for (auto& view : mmuViews)
+		view = {};
+	mmuFastFlushJumps();
 }
 
 void mmuFastFlushJumps()
 {
-	for (u32 i = 0; i < MmuFastTables::JumpTables; i++)
+	if (!mmuFastAvailable())
+		return;
+	for (u32 i = 0; i < addrspace::ViewCount; i++)
 		flushJumpTable(i);
-	selectJumpTable();
+	selectView();
 	flushSq();
-}
-
-static void flushSlot0()
-{
-	for (u32 i = 0; i < slot0Count; i++)
-		mmuFast.page[slot0Pages[i]] = 0;
-	slot0Count = 0;
 }
 
 void mmuFastSwitchAsid()
 {
-	flushSlot0();
-	selectJumpTable();
+	if (!mmuFastAvailable())
+		return;
+	selectView();
 	flushSq();
 }
 
-void mmuFastFlush(bool full)
+void mmuFastFlush()
 {
-	flushSlot0();
-	if (full)
-	{
-		for (u32 i = 0; i < userCount; i++)
-			mmuFast.page[userPages[i]] = 0;
-		userCount = 0;
-	}
+	if (!mmuFastAvailable())
+		return;
+	for (u32 i = 0; i < addrspace::ViewCount; i++)
+		addrspace::unmapView(i, 0, 0x80000000u);
+	mmuFastFlushJumps();
+}
+
+void mmuFastTlbChanged()
+{
+	if (!mmuFastAvailable())
+		return;
+	for (u32 i = 0; i < addrspace::ViewCount; i++)
+		addrspace::unmapView(i, 0, 32 * 1024 * 1024);
 	mmuFastFlushJumps();
 }
 
 void mmuFastRemoveJump(u32 vaddr, void *code)
 {
-	for (auto& table : mmuFast.jump)
+	if (!mmuFastAvailable())
+		return;
+	for (u32 i = 0; i < addrspace::ViewCount; i++)
 	{
-		auto& jump = table[MmuFastTables::jumpIndex(vaddr)];
-		if (jump.code == code)
+		auto& jump = getJumps(i)[MmuFastTables::jumpIndex(vaddr)];
+		if (mmuViews[i].jumps && jump.code == code)
 			jump = NoJump;
 	}
 }
@@ -440,22 +447,15 @@ void mmuFastRemoveJump(u32 vaddr, void *code)
 void mmuFastAddJump(u32 vaddr, void *code)
 {
 	// The WinCE hack also changes the ASID register
-	selectJumpTable();
-	mmuFast.currentJumps[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
-	jumpTables[CCN_PTEH.ASID % MmuFastTables::JumpTables].used = true;
+	selectView();
+	getJumps(currentView())[MmuFastTables::jumpIndex(vaddr)] = { vaddr, code };
+	mmuViews[currentView()].jumps = true;
 }
 
 void mmuFastAddPage(u32 vaddr, u32 paddr)
 {
-	const u32 vpn = vaddr >> 12;
-	if (mmuFast.page[vpn] == 0)
-	{
-		if (vpn < std::size(slot0Pages))
-			slot0Pages[slot0Count++] = vpn;
-		else
-			userPages[userCount++] = vpn;
-	}
-	mmuFast.page[vpn] = (u64)addrspace::ram_base + (paddr & ~0xfff) - (vaddr & ~0xfff);
+	selectView();
+	addrspace::mapViewPage(currentView(), vaddr, paddr);
 }
 
 void mmuFastAddSq(u32 vaddr, u32 paddr)

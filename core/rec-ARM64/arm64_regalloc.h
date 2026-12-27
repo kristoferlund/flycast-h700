@@ -46,7 +46,7 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
 
 	void DoAlloc(RuntimeBlockInfo* block)
 	{
-		lazyWriteback = mmu_enabled() && addrspace::fullSpace;
+		lazyWriteback = mmu_enabled() && mmuFastAvailable();
 		unsaved.clear();
 		RegAlloc::DoAlloc(block, alloc_regs, alloc_fregs);
 	}

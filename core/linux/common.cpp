@@ -42,12 +42,14 @@ static struct sigaction next_bus_handler;
 
 void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 {
+	// Memory seen by a Windows CE process
+	void * const address = addrspace::translateViewPointer(si->si_addr);
 	// Ram watcher for net rollback
-	if (memwatch::writeAccess(si->si_addr))
+	if (memwatch::writeAccess(address))
 		return;
 #if FEAT_SHREC == DYNAREC_JIT
 	// data write in a page that also contains code
-	if (bm_IsTrackedData(si->si_addr))
+	if (bm_IsTrackedData(address))
 	{
 		host_context_t ctx;
 		context_from_segfault(&ctx, segfault_ctx);
@@ -59,14 +61,14 @@ void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 	}
 #endif
 	// code protection in RAM
-	if (bm_RamWriteAccess(si->si_addr))
+	if (bm_RamWriteAccess(address))
 		return;
 	// texture protection in VRAM
-	if (VramLockedWrite((u8*)si->si_addr))
+	if (VramLockedWrite((u8*)address))
 		return;
 #if FEAT_SHREC == DYNAREC_JIT
 	// FPCB jump table protection
-	if (addrspace::bm_lockedWrite((u8*)si->si_addr))
+	if (addrspace::bm_lockedWrite((u8*)address))
 		return;
 
 	// fast mem access rewriting

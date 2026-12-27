@@ -6,7 +6,13 @@
 #include "hw/sh4/sh4_mem.h"
 #include "oslib/oslib.h"
 #include "oslib/virtmem.h"
+#include <algorithm>
 #include <cassert>
+#include <mutex>
+#include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace addrspace
 {
@@ -356,6 +362,170 @@ static u64 aramOffset() {
 // After the writable AICA RAM
 constexpr u64 RAM_ALIAS = 4_GB + ARAM_SIZE_MAX;
 
+u8 *views;
+
+#ifdef USE_FULL_SPACE
+static u8 *viewReservation;
+// Textures are locked by the rendering thread
+static std::mutex viewMutex;
+// Host addresses where each page of RAM, then VRAM, is mapped in the views
+static std::vector<u8 *> viewAliases[(RAM_SIZE_MAX + VRAM_SIZE_MAX) / PAGE_SIZE];
+static bool viewLocked[std::size(viewAliases)];
+static std::vector<u32> viewPages[ViewCount];	// vpn of all known pages
+
+bool initViews()
+{
+	if (views != nullptr)
+		return true;
+	if (!fullSpace || sysconf(_SC_PAGESIZE) != 4096 || getenv("FLYCAST_NO_VIEWS") != nullptr)
+		return false;
+	viewReservation = (u8 *)virtmem::reserve(ViewCount * ViewStride + 64_KB);
+	if (viewReservation == nullptr)
+		return false;
+	u8 *start = (u8 *)(((uintptr_t)viewReservation + 0xffff) & ~(uintptr_t)0xffff);
+	views = start + ViewPhysOffset;
+	for (u32 i = 0; i < ViewCount; i++)
+		virtmem::region_unlock(getView(i) - ViewPhysOffset, ViewPhysOffset);
+	return true;
+}
+
+// Index in viewAliases, or -1
+static int getAliasIndex(u32 paddr)
+{
+	if ((paddr >> 29) == 7 || (paddr >> 26) == (0x7C000000 >> 26))
+		return -1;
+	paddr &= 0x1FFFFFFF;
+	if ((paddr >> 26) == 3)
+		return (paddr & RAM_MASK) / PAGE_SIZE;
+	if ((paddr >> 24) == 4 || (paddr >> 24) == 6)
+		return ((paddr & VRAM_MASK) + RAM_SIZE_MAX) / PAGE_SIZE;
+	return -1;
+}
+
+void mapViewPage(u32 view, u32 vaddr, u32 paddr)
+{
+	const std::lock_guard<std::mutex> _(viewMutex);
+	const u32 vpn = vaddr >> 12;
+	u32& phys = getViewPhys(view)[vpn];
+	if (phys != 0)
+		return;
+	phys = (paddr & ~0xfff) | 1;
+	viewPages[view].push_back(vpn);
+	u8 *page = getView(view) + (vaddr & ~0xfff);
+	const int index = getAliasIndex(paddr);
+	bool rc = true;
+	if (index >= 0)
+	{
+		const u32 offset = index >= (int)(RAM_SIZE_MAX / PAGE_SIZE)
+				? MAP_VRAM_START_OFFSET + index * PAGE_SIZE - RAM_SIZE_MAX : MAP_RAM_START_OFFSET + index * PAGE_SIZE;
+		rc = virtmem::map_page(page, offset, !viewLocked[index]);
+		viewAliases[index].push_back(page);
+	}
+	else if ((paddr >> 29) != 7 && (paddr & 0x1F800000) == 0x00800000)
+		rc = virtmem::map_page(page, MAP_ARAM_START_OFFSET + (paddr & ARAM_MASK & ~0xfff), false);
+	if (!rc)
+		die("mmap failed");
+}
+
+void unmapView(u32 view, u32 vaddr, u64 size)
+{
+	const std::lock_guard<std::mutex> _(viewMutex);
+	const u32 first = vaddr >> 12;
+	const u32 last = first + (u32)(size >> 12);
+	auto& pages = viewPages[view];
+	u32 *phys = getViewPhys(view);
+	u8 *base = getView(view);
+	bool found = false;
+	size_t kept = 0;
+	for (u32 vpn : pages)
+	{
+		if (vpn < first || vpn >= last)
+		{
+			pages[kept++] = vpn;
+			continue;
+		}
+		found = true;
+		const int index = getAliasIndex(phys[vpn]);
+		if (index >= 0)
+		{
+			auto& aliases = viewAliases[index];
+			aliases.erase(std::remove(aliases.begin(), aliases.end(), base + ((u64)vpn << 12)), aliases.end());
+		}
+		phys[vpn] = 0;
+	}
+	pages.resize(kept);
+	if (found)
+		virtmem::unmap_pages(base + vaddr, size);
+}
+
+static void lockViews(u32 firstPage, u32 offset, u32 size, bool lock)
+{
+	if (size == 0)
+		return;
+	const std::lock_guard<std::mutex> _(viewMutex);
+	for (u32 i = firstPage + offset / PAGE_SIZE; i <= firstPage + (offset + size - 1) / PAGE_SIZE && i < std::size(viewLocked); i++)
+	{
+		if (viewLocked[i] == lock)
+			continue;
+		viewLocked[i] = lock;
+		for (u8 *page : viewAliases[i])
+			lock ? virtmem::region_lock(page, PAGE_SIZE) : virtmem::region_unlock(page, PAGE_SIZE);
+	}
+}
+
+bool getViewAddress(const void *p, u32& view, u32& vaddr)
+{
+	if (views == nullptr || (const u8 *)p < views)
+		return false;
+	const u64 offset = (const u8 *)p - views;
+	if (offset / ViewStride >= ViewCount || offset % ViewStride >= 4_GB)
+		return false;
+	view = (u32)(offset / ViewStride);
+	vaddr = (u32)(offset % ViewStride);
+	return true;
+}
+
+void *translateViewPointer(void *p)
+{
+	u32 view, vaddr;
+	if (!getViewAddress(p, view, vaddr))
+		return p;
+	const u32 phys = getViewPhys(view)[vaddr >> 12];
+	const int index = phys == 0 ? -1 : getAliasIndex(phys);
+	if (index < 0)
+		return p;
+	if (index >= (int)(RAM_SIZE_MAX / PAGE_SIZE))
+		return ram_base + 0x04000000 + index * PAGE_SIZE - RAM_SIZE_MAX + (vaddr & 0xfff);
+	else
+		return ram_base + 0x0C000000 + index * PAGE_SIZE + (vaddr & 0xfff);
+}
+
+static void resetViews()
+{
+	if (views != nullptr)
+		for (u32 i = 0; i < ViewCount; i++)
+			unmapView(i, 0, 4_GB);
+	memset(viewLocked, 0, sizeof(viewLocked));
+}
+
+static void termViews()
+{
+	resetViews();
+	if (views != nullptr)
+		virtmem::release(viewReservation, ViewCount * ViewStride + 64_KB);
+	views = nullptr;
+}
+#else
+bool initViews() { return false; }
+void mapViewPage(u32 view, u32 vaddr, u32 paddr) {}
+void unmapView(u32 view, u32 vaddr, u64 size) {}
+static void lockViews(u32 firstPage, u32 offset, u32 size, bool lock) {}
+bool getViewAddress(const void *p, u32& view, u32& vaddr) { return false; }
+void *translateViewPointer(void *p) { return p; }
+static void resetViews() {}
+static void termViews() {}
+#endif
+
 // Protects or unprotects a range in all the mirrors that are write protected.
 // offset is in the first 512 MB
 static void lockMirrors(u32 offset, u32 size, bool lock, bool p1)
@@ -371,10 +541,12 @@ static void lockMirrors(u32 offset, u32 size, bool lock, bool p1)
 }
 
 void lockRam(u32 offset, u32 size) {
+	lockViews(0, offset & RAM_MASK, size, true);
 	lockMirrors(offset, size, true, true);
 }
 
 void unlockRam(u32 offset, u32 size) {
+	lockViews(0, offset & RAM_MASK, size, false);
 	lockMirrors(offset, size, false, true);
 }
 
@@ -474,6 +646,7 @@ static void termMappings()
 
 void initMappings()
 {
+	resetViews();
 	termMappings();
 	// Fallback to statically allocated buffers, this results in slow-ops being generated.
 	if (ram_base == nullptr)
@@ -550,6 +723,7 @@ void release()
 {
 	if (ram_base != nullptr)
 	{
+		termViews();
 		virtmem::destroy();
 		ram_base = nullptr;
 		ramAlias = nullptr;
@@ -567,6 +741,7 @@ void protectVram(u32 addr, u32 size)
 #ifndef __SWITCH__
 	if (virtmemEnabled())
 	{
+		lockViews(RAM_SIZE_MAX / PAGE_SIZE, addr, size, true);
 		lockMirrors(0x04000000 + addr, size, true, false);	// P0
 		//virtmem::region_lock(ram_base + 0x06000000 + addr, size);	// P0 - mirror
 		if (VRAM_SIZE == 0x800000)
@@ -589,6 +764,7 @@ void unprotectVram(u32 addr, u32 size)
 #ifndef __SWITCH__
 	if (virtmemEnabled())
 	{
+		lockViews(RAM_SIZE_MAX / PAGE_SIZE, addr, size, false);
 		lockMirrors(0x04000000 + addr, size, false, false);		// P0
 		//virtmem::region_unlock(ram_base + 0x06000000 + addr, size);	// P0 - mirror
 		if (VRAM_SIZE == 0x800000)

@@ -341,7 +341,7 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 	// code is the RX addr to return after, however bm_GetBlock returns RW
 	//DEBUG_LOG(DYNAREC, "rdv_LinkBlock %p pc %08x", code, dpc);
 #if defined(FAST_MMU) && HOST_CPU == CPU_ARM64
-	if (mmu_enabled() && addrspace::fullSpace)
+	if (mmu_enabled() && mmuFastAvailable())
 		return linkMmuBlock(code, dpc);
 #endif
 	RuntimeBlockInfoPtr rbi = bm_GetBlock(code);

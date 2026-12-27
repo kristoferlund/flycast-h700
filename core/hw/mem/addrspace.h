@@ -90,6 +90,32 @@ u32 getVramOffset(void *addr);
 void lockRam(u32 offset, u32 size);
 void unlockRam(u32 offset, u32 size);
 u32 getRegionOffset(void *p);
+
+// Views of the virtual address space of a Windows CE process, used by the arm64 recompiler when the mmu is on.
+// The pages are mapped when they are first accessed, so a guest access is a single host instruction: the host mmu
+// does the translation. Before each view are its table of physical addresses and its jump table.
+constexpr u32 ViewCount = 8;
+constexpr u32 ViewJumpOffset = 0x40000;
+constexpr u32 ViewPhysOffset = ViewJumpOffset + 0x400000;
+extern u8 *views;		// null if not available
+constexpr u64 ViewStride = 0x100000000ull + 0x450000;
+
+static inline u8 *getView(u32 i) {
+	return views + i * ViewStride;
+}
+// Physical address of each 4K page | 1, or 0 if unknown
+static inline u32 *getViewPhys(u32 i) {
+	return (u32 *)(getView(i) - ViewPhysOffset);
+}
+bool initViews();
+void mapViewPage(u32 view, u32 vaddr, u32 paddr);
+// Forget pages
+void unmapView(u32 view, u32 vaddr, u64 size);
+// Returns true if p is in a view
+bool getViewAddress(const void *p, u32& view, u32& vaddr);
+// If p is in a RAM or VRAM page mapped in a view, returns the same location at ram_base. Otherwise returns p.
+void *translateViewPointer(void *p);
+
 void getAddress(void** out_ram_base, void** out_ram, void** out_vram, void** out_aica);
 
 } // namespace addrspace

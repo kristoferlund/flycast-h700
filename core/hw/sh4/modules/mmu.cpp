@@ -455,6 +455,10 @@ void mmu_set_state()
 	{
 		mmuOn = false;
 	}
+#ifdef FAST_MMU
+	if (mmuOn)
+		mmuFastInit();
+#endif
 
 	SetMemoryHandlers();
 	setSqwHandler();
@@ -485,7 +489,6 @@ void MMU_init()
 	// pre-fill kernel memory
 	for (u32 vpn = std::size(mmuAddressLUT) / 2; vpn < std::size(mmuAddressLUT); vpn++)
 		mmuAddressLUT[vpn] = vpn << 12;
-	mmuFastInit();
 #endif
 }
 

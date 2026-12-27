@@ -64,4 +64,11 @@ bool region_lock(void *start, std::size_t len);
 bool region_unlock(void *start, std::size_t len);
 bool region_set_exec(void *start, std::size_t len);
 
+
+// Posix only. Address space that isn't accessible until pages of the shared memory are mapped into it
+void *reserve(size_t size);
+void release(void *address, size_t size);
+bool map_page(void *address, size_t offset, bool readwrite);
+void unmap_pages(void *address, size_t size);
+
 } // namespace vmem

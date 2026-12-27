@@ -248,6 +248,39 @@ void create_mappings(const Mapping *vmem_maps, unsigned nummaps) {
 	}
 }
 
+void *reserve(size_t size)
+{
+	void *p = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON
+#ifdef MAP_NORESERVE
+			| MAP_NORESERVE
+#endif
+			, -1, 0);
+	return p == MAP_FAILED ? nullptr : p;
+}
+
+void release(void *address, size_t size) {
+	munmap(address, size);
+}
+
+bool map_page(void *address, size_t offset, bool readwrite)
+{
+	int flags = MAP_SHARED | MAP_FIXED;
+#ifdef MAP_POPULATE
+	flags |= MAP_POPULATE;
+#endif
+	return mmap(address, PAGE_SIZE, PROT_READ | (readwrite ? PROT_WRITE : 0), flags, vmem_fd, offset) != MAP_FAILED;
+}
+
+void unmap_pages(void *address, size_t size)
+{
+	int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+#ifdef MAP_NORESERVE
+	flags |= MAP_NORESERVE;
+#endif
+	if (mmap(address, size, PROT_NONE, flags, -1, 0) == MAP_FAILED)
+		die("mmap failed...");
+}
+
 // Prepares the code region for JIT operations, thus marking it as RWX
 bool prepare_jit_block(void *code_area, size_t size, void **code_area_rwx)
 {
