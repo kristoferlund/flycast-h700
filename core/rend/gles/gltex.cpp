@@ -285,7 +285,26 @@ void ReadRTTBuffer()
 			tmp_buf.init(w, h);
 
 			u8 *p = (u8 *)tmp_buf.data();
-			glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, p);
+			// Only the clipping area is used, and reading pixels is very slow on some mobile GPUs
+			const auto& clip = gl.rendContext->fbClip;
+			const int x0 = std::clamp(clip.origin.x, 0, (int)w);
+			const int y0 = std::clamp(clip.origin.y, 0, (int)h);
+			const int x1 = std::clamp(clip.origin.x + clip.size.x, x0, (int)w);
+			const int y1 = std::clamp(clip.origin.y + clip.size.y, y0, (int)h);
+#ifdef GL_PACK_ROW_LENGTH
+			if (gl.gl_major >= 3)
+			{
+				if (x1 > x0 && y1 > y0)
+				{
+					glPixelStorei(GL_PACK_ROW_LENGTH, w);
+					glReadPixels(x0, y0, x1 - x0, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE, p + (y0 * w + x0) * 4);
+					glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+				}
+			}
+			else
+#endif
+				if (y1 > y0)
+					glReadPixels(0, y0, w, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE, p + y0 * w * 4);
 
 			WriteTextureToVRam(w, h, p, dst, gl.rendContext->fb_W_CTRL, linestride, gl.rendContext->fbClip);
 		}
